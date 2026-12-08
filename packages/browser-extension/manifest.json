@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "DSH Web Agent Bridge",
+  "version": "0.1.0",
+  "description": "Bidirectional local WebSocket bridge between DeepSeek Harness (dsh) and Web AI sites (Gemini, ChatGPT, DeepSeek, Claude).",
+  "permissions": ["tabs", "storage", "alarms"],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://chatgpt.com/*",
+    "https://chat.deepseek.com/*",
+    "https://claude.ai/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "dist/background/index.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://chat.deepseek.com/*",
+        "https://claude.ai/*"
+      ],
+      "js": ["content-loader.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["dist/*"],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://chat.deepseek.com/*",
+        "https://claude.ai/*"
+      ]
+    }
+  ]
+}

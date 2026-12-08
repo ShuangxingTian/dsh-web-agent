@@ -1,0 +1,466 @@
+import assert from 'node:assert/strict'
+import test, { after } from 'node:test'
+import WebSocket from 'ws'
+import { apply } from '../dist/index.js'
+
+// Track every client socket so a test that forgot to close (or a rejected
+// handshake) cannot keep the runner alive after all tests finish.
+const openSockets = new Set()
+after(() => {
+  for (const ws of openSockets) {
+    try {
+      ws.terminate()
+    } catch {
+      // already gone
+    }
+  }
+  openSockets.clear()
+  // All tests have completed. Force the worker to exit so a library-level
+  // ref'd handle cannot hang the run, while preserving a failing exit code.
+  setTimeout(() => process.exit(process.exitCode ?? 0), 200)
+})
+
+// ---------------------------------------------------------------------------
+// Test harness
+// ---------------------------------------------------------------------------
+
+function makeMockTools(definitions, options = {}) {
+  return {
+    // Real DSH contract: definitions(scope) returns tool definitions.
+    definitions: (agent) => {
+      if (options.requireAgent && !agent) throw new Error('definitions called without agent')
+      return definitions
+    },
+    execute: async ({ calls, agent, signal }) => {
+      if (!agent) throw new Error('execute called without agent')
+      const call = calls[0]
+      assert.equal(call.type, 'tool-call', 'tools.execute must receive type "tool-call"')
+      assert.equal(typeof call.arguments, 'string', 'tools.execute arguments must be a JSON string')
+      const args = JSON.parse(call.arguments)
+      if (call.name === 'read') {
+        return {
+          results: [{ callId: call.id, content: [{ type: 'text', text: `read:${args.path ?? ''}` }], isError: false }],
+        }
+      }
+      return {
+        results: [{ callId: call.id, content: [{ type: 'text', text: `ok:${call.name}` }], isError: false }],
+      }
+    },
+  }
+}
+
+function createHarness(config = {}, tools = makeMockTools([
+  { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: {} } },
+  { name: 'grep', description: 'Search text', parameters: { type: 'object', properties: {} } },
+  { name: 'write', description: 'Write a file', parameters: { type: 'object', properties: {} } },
+  { name: 'terminal_send', description: 'Type into a terminal', parameters: { type: 'object', properties: {} } },
+])) {
+  let cleanupEffect = null
+  let registeredProvider = null
+  const service = apply(
+    {
+      tools,
+      subagents: {
+        registerProvider: (provider) => {
+          registeredProvider = provider
+          return () => {
+            registeredProvider = null
+          }
+        },
+      },
+      agents: {
+        currentInitiator: () => ({ id: 'agent-1' }),
+        list: () => [{ id: 'agent-1' }],
+      },
+      effect: (cb) => {
+        cleanupEffect = cb()
+      },
+    },
+    config,
+  )
+  return {
+    service,
+    getProvider: () => registeredProvider,
+    async cleanup() {
+      if (typeof cleanupEffect === 'function') await cleanupEffect()
+    },
+  }
+}
+
+function openWs(url, origin) {
+  return new Promise((resolve, reject) => {
+    const ws = origin ? new WebSocket(url, { origin }) : new WebSocket(url)
+    openSockets.add(ws)
+    ws.once('close', () => openSockets.delete(ws))
+    const fail = (err) => {
+      try {
+        ws.terminate()
+      } catch {
+        // already closed
+      }
+      reject(err)
+    }
+    ws.once('open', () => resolve(ws))
+    ws.once('error', fail)
+    ws.once('unexpected-response', (_req, res) => fail(new Error(`unexpected-response ${res.statusCode}`)))
+  })
+}
+
+function sendHandshake(ws, params, id = 'hs') {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.off('message', onMessage)
+      reject(new Error('handshake response timeout'))
+    }, 3000)
+    const onMessage = (raw) => {
+      let frame
+      try {
+        frame = JSON.parse(raw.toString())
+      } catch {
+        return
+      }
+      if (frame.kind !== 'res') return
+      clearTimeout(timer)
+      ws.off('message', onMessage)
+      resolve(frame)
+    }
+    ws.on('message', onMessage)
+    ws.send(JSON.stringify({ kind: 'req', id, method: 'handshake', params }))
+  })
+}
+
+async function connectMockExtension(url, token, options = {}) {
+  const ws = await openWs(url, options.origin ?? 'chrome-extension://mock-ext-id')
+  const pending = new Map()
+  let seq = 0
+  ws.on('message', (raw) => {
+    let frame
+    try {
+      frame = JSON.parse(raw.toString())
+    } catch {
+      return
+    }
+    if (frame.kind !== 'res') return
+    const entry = pending.get(frame.id)
+    if (!entry) return
+    pending.delete(frame.id)
+    if (frame.ok) entry.resolve(frame.result)
+    else entry.reject(new Error(`${frame.error.code}: ${frame.error.message}`))
+  })
+  const sendReq = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = `req-${++seq}`
+      pending.set(id, { resolve, reject })
+      ws.send(JSON.stringify({ kind: 'req', id, method, params }))
+    })
+  const handshake = await sendHandshake(ws, {
+    token,
+    extensionVersion: '0.1.0',
+    clientId: options.clientId ?? 'test-ext',
+  })
+  if (!handshake.ok) throw new Error(`handshake failed: ${handshake.error?.code}`)
+  return { ws, sessionToken: handshake.result.sessionToken, sendReq, close: () => ws.terminate() }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function tabInfo(tabId, siteId = 'gemini') {
+  return {
+    tabId,
+    siteId,
+    url: 'https://gemini.google.com/app',
+    status: 'idle',
+    capabilities: { fileUpload: true, stopGeneration: true, newChat: true },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Reject no-Origin connections and one-time handshake token reuse
+// ---------------------------------------------------------------------------
+
+test('rejects connections without Origin and rejects a reused handshake token', async () => {
+  const harness = createHarness()
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = `ws://${host}:${port}`
+
+  try {
+    // No Origin header -> verifyClient must reject.
+    let rejectedWithoutOrigin = false
+    try {
+      const ws = await openWs(url)
+      // If the connection unexpectedly opened, drive a handshake and expect a close.
+      await new Promise((resolve) => {
+        ws.once('close', resolve)
+        ws.send(JSON.stringify({ kind: 'req', id: 'x', method: 'handshake', params: { token, clientId: 'c0', extensionVersion: '0.1.0' } }))
+        setTimeout(resolve, 800)
+      })
+    } catch {
+      rejectedWithoutOrigin = true
+    }
+    assert.equal(rejectedWithoutOrigin, true, 'a connection without Origin must be rejected')
+
+    // First valid handshake consumes the one-time token.
+    const first = await connectMockExtension(url, token, { clientId: 'client-1' })
+    assert.ok(first.sessionToken)
+
+    // A second client presenting the same pairing token must be rejected.
+    const secondWs = await openWs(url, 'chrome-extension://mock-ext-id')
+    const second = await sendHandshake(secondWs, {
+      token,
+      extensionVersion: '0.1.0',
+      clientId: 'client-2',
+    })
+    assert.equal(second.ok, false)
+    assert.equal(second.error.code, 'UNAUTHORIZED')
+    secondWs.terminate()
+    first.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 2. Default read-only allowlist blocks write / terminal_send
+// ---------------------------------------------------------------------------
+
+test('default read-only allowlist exposes only read tools and blocks write/terminal_send', async () => {
+  const harness = createHarness()
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = `ws://${host}:${port}`
+
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-ro' })
+    await ext.sendReq('tab.register', {
+      tab: {
+        tabId: 42,
+        siteId: 'gemini',
+        url: 'https://gemini.google.com/app',
+        status: 'idle',
+        capabilities: { fileUpload: true, stopGeneration: true, newChat: true },
+      },
+    })
+
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    const names = listed.tools.map((t) => t.name).sort()
+    assert.deepEqual(names, ['grep', 'read'], 'only read-only tools should be exposed by default')
+
+    const readRes = await ext.sendReq('tools.call', {
+      callId: 'call-read',
+      name: 'read',
+      args: { path: 'README.md' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(readRes.isError, false)
+    assert.match(readRes.content, /read:README\.md/)
+
+    const writeRes = await ext.sendReq('tools.call', {
+      callId: 'call-write',
+      name: 'write',
+      args: { path: 'x', content: 'y' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(writeRes.isError, true)
+    assert.match(writeRes.content, /not permitted/)
+
+    const termRes = await ext.sendReq('tools.call', {
+      callId: 'call-term',
+      name: 'terminal_send',
+      args: { text: 'rm -rf' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(termRes.isError, true)
+    assert.match(termRes.content, /not permitted/)
+
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 3. Disconnect cascades: TabPool unregisters that client's tabs and releases locks
+// ---------------------------------------------------------------------------
+
+test('a socket disconnect removes that client\u2019s tabs and releases their locks', async () => {
+  const harness = createHarness()
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = `ws://${host}:${port}`
+
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-dc' })
+    await ext.sendReq('tab.register', {
+      tab: {
+        tabId: 7,
+        siteId: 'gemini',
+        url: 'https://gemini.google.com/app',
+        status: 'idle',
+        capabilities: { fileUpload: true, stopGeneration: true, newChat: true },
+      },
+    })
+    assert.equal(harness.service.tabs.list().length, 1)
+
+    const ac = new AbortController()
+    const lease = await harness.service.tabs.acquire('gemini', ac.signal)
+    assert.equal(harness.service.tabs.isLocked('client-dc', 7), true)
+
+    ext.close()
+    await sleep(200)
+
+    assert.equal(harness.service.tabs.list().length, 0, 'disconnected client tabs must be removed')
+    assert.equal(harness.service.tabs.isLocked('client-dc', 7), false, 'disconnected client locks must be released')
+    lease.release()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 4. Subagent start refuses an exhausted maxDepth budget
+// ---------------------------------------------------------------------------
+
+test('web-ai subagent start rejects maxDepth 0', async () => {
+  const harness = createHarness()
+  try {
+    const provider = harness.getProvider()
+    assert.ok(provider, 'web-ai provider must be registered')
+    assert.equal(provider.name, 'web-ai')
+    const ac = new AbortController()
+    await assert.rejects(
+      () =>
+        provider.start({
+          cwd: process.cwd(),
+          agentPreset: 'gemini',
+          prompt: [{ type: 'text', text: 'hello' }],
+          signal: ac.signal,
+          maxDepth: 0,
+        }),
+      /NO_DEPTH_BUDGET|maxDepth/,
+    )
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 5. Wildcard allowTools + deny precedence
+// ---------------------------------------------------------------------------
+
+test('wildcard allowTools admits write/edit/skill* while denyTools blocks web_ai_subagent', async () => {
+  const tools = makeMockTools([
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+    { name: 'write', description: 'Write', parameters: { type: 'object', properties: {} } },
+    { name: 'edit', description: 'Edit', parameters: { type: 'object', properties: {} } },
+    { name: 'skill_run', description: 'Run a skill', parameters: { type: 'object', properties: {} } },
+    { name: 'web_ai_subagent', description: 'Loop risk', parameters: { type: 'object', properties: {} } },
+  ])
+  const harness = createHarness(
+    { allowTools: ['skill*', 'edit', 'write'], denyTools: ['web_ai_subagent'] },
+    tools,
+  )
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = `ws://${host}:${port}`
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-wild' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    const names = listed.tools.map((t) => t.name).sort()
+    assert.deepEqual(names, ['edit', 'skill_run', 'write'])
+
+    const skill = await ext.sendReq('tools.call', {
+      callId: 'c-skill',
+      name: 'skill_run',
+      args: { skill: 'x' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(skill.isError, false)
+
+    const denied = await ext.sendReq('tools.call', {
+      callId: 'c-denied',
+      name: 'web_ai_subagent',
+      args: {},
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(denied.isError, true)
+    assert.match(denied.content, /not permitted/)
+
+    const readBlocked = await ext.sendReq('tools.call', {
+      callId: 'c-read',
+      name: 'read',
+      args: { path: 'x' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(readBlocked.isError, true)
+    assert.match(readBlocked.content, /not permitted/)
+
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 6. Disconnect frees the per-site concurrency slot immediately
+// ---------------------------------------------------------------------------
+
+test('disconnect releases the per-site slot so a new client can acquire without waiting for lease timeout', async () => {
+  const harness = createHarness()
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = `ws://${host}:${port}`
+  try {
+    const a = await connectMockExtension(url, token, { clientId: 'client-a' })
+    await a.sendReq('tab.register', { tab: tabInfo(7) })
+    const ac = new AbortController()
+    const leaseA = await harness.service.tabs.acquire('gemini', ac.signal)
+    assert.equal(harness.service.tabs.isLocked('client-a', 7), true)
+
+    a.close()
+    await sleep(200)
+    assert.equal(harness.service.tabs.isLocked('client-a', 7), false)
+
+    const token2 = harness.service.gateway.mintHandshakeToken()
+    const b = await connectMockExtension(url, token2, { clientId: 'client-b' })
+    await b.sendReq('tab.register', { tab: tabInfo(8) })
+
+    const ac2 = new AbortController()
+    const leaseB = await Promise.race([
+      harness.service.tabs.acquire('gemini', ac2.signal),
+      sleep(1000).then(() => {
+        throw new Error('acquire did not resolve immediately (slot leaked)')
+      }),
+    ])
+    assert.ok(leaseB)
+    leaseB.release()
+    leaseA.release()
+    b.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 7. mintHandshakeToken allows a second pairing on the same gateway instance
+// ---------------------------------------------------------------------------
+
+test('mintHandshakeToken issues a fresh token for a second pairing on the same gateway', async () => {
+  const harness = createHarness()
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = `ws://${host}:${port}`
+  try {
+    const first = await connectMockExtension(url, token, { clientId: 'pair-1' })
+    assert.ok(first.sessionToken)
+    first.close()
+
+    const token2 = harness.service.gateway.mintHandshakeToken()
+    const second = await connectMockExtension(url, token2, { clientId: 'pair-2' })
+    assert.ok(second.sessionToken)
+    second.close()
+  } finally {
+    await harness.cleanup()
+  }
+})

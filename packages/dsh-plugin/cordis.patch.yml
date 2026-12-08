@@ -1,0 +1,38 @@
+# Mounts the local WebSocket Web AI bridge plugin into a dsh profile.
+- insert:
+    - id: web-ai-bridge
+      name: '@dsh-web-agent/dsh-plugin'
+      config:
+        host: '127.0.0.1'
+        port: 18765
+        maxConcurrentPerSite: 1
+        leaseTimeoutMs: 240000
+        defaultTurnTimeoutMs: 180000
+        extensionDir: 'D:/code/dsh-web-agent/packages/browser-extension'
+        # Full workspace allowlist (deny of web_ai_* is always applied by the plugin).
+        allowTools:
+          - read
+          - write
+          - edit
+          - apply_patch
+          - glob
+          - grep
+          - working_directory
+          - session_*
+          - load_workspace_dependencies
+          - terminal_*
+          - user_terminal_*
+          - job_*
+          - dsh_delegate
+          - skill*
+          - load_skill*
+          - lsp*
+          - mcp_*
+    - id: web-ai-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: web-ai
+        toolName: web_ai_subagent
+        agentPreset: gemini
+        allowedAgentPresets: [gemini, chatgpt, deepseek, claude]
+        maxDepth: 2

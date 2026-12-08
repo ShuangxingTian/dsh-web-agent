@@ -1,0 +1,233 @@
+/**
+ * Shared bidirectional WebSocket protocol between the DSH plugin gateway
+ * and the multi-site browser extension.
+ */
+
+export type KnownSiteId = 'gemini' | 'chatgpt' | 'deepseek' | 'claude'
+export type SiteId = KnownSiteId | (string & {})
+
+export type TabStatus =
+  | 'idle'
+  | 'busy'
+  | 'waiting_human'
+  | 'logged_out'
+  | 'selector_broken'
+
+export interface SiteCapabilities {
+  readonly fileUpload: boolean
+  readonly stopGeneration: boolean
+  readonly newChat: boolean
+  readonly networkIntercept?: boolean
+}
+
+export interface TabInfo {
+  readonly tabId: number
+  readonly siteId: SiteId
+  readonly url: string
+  readonly title?: string
+  readonly status: TabStatus
+  readonly capabilities: SiteCapabilities
+  readonly updatedAt: number
+}
+
+export type ProtocolErrorCode =
+  | 'UNAUTHORIZED'
+  | 'INVALID_FRAME'
+  | 'UNKNOWN_METHOD'
+  | 'TAB_NOT_FOUND'
+  | 'TAB_BUSY'
+  | 'NO_AVAILABLE_TAB'
+  | 'SELECTOR_BROKEN'
+  | 'LOGGED_OUT'
+  | 'HUMAN_INTERVENTION_REQUIRED'
+  | 'TOOL_NOT_FOUND'
+  | 'TOOL_DENIED'
+  | 'TOOL_FAILED'
+  | 'ABORTED'
+  | 'TIMEOUT'
+  | 'INTERNAL_ERROR'
+
+export interface ProtocolError {
+  readonly code: ProtocolErrorCode
+  readonly message: string
+  readonly retryable?: boolean
+}
+
+export interface WsRequestFrame<TParams = unknown> {
+  readonly kind: 'req'
+  readonly id: string
+  readonly method: string
+  readonly params?: TParams
+}
+
+export interface WsSuccessResponseFrame<TResult = unknown> {
+  readonly kind: 'res'
+  readonly id: string
+  readonly ok: true
+  readonly result?: TResult
+}
+
+export interface WsErrorResponseFrame {
+  readonly kind: 'res'
+  readonly id: string
+  readonly ok: false
+  readonly error: ProtocolError
+}
+
+export type WsResponseFrame<TResult = unknown> =
+  | WsSuccessResponseFrame<TResult>
+  | WsErrorResponseFrame
+
+export interface WsEventFrame<TPayload = unknown> {
+  readonly kind: 'event'
+  readonly topic: string
+  readonly payload: TPayload
+}
+
+export type WsFrame = WsRequestFrame | WsResponseFrame | WsEventFrame
+
+// --- Handshake & Health ---
+
+export interface HandshakeParams {
+  readonly token: string
+  readonly extensionVersion: string
+  readonly clientId: string
+  /** Reconnect credential issued by a prior handshake. When present the gateway accepts a returning client without consuming the one-time handshake token. */
+  readonly sessionToken?: string
+}
+
+export interface HandshakeResult {
+  readonly sessionToken: string
+  readonly protocolVersion: string
+  readonly heartbeatIntervalMs: number
+}
+
+export const PROTOCOL_VERSION = '0.1.0'
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
+
+// --- Tab Management ---
+
+export interface TabRegisterParams {
+  readonly tab: Omit<TabInfo, 'updatedAt'>
+}
+
+export interface TabUnregisterParams {
+  readonly tabId: number
+}
+
+export interface TabStateEvent {
+  readonly tabId: number
+  readonly siteId: SiteId
+  readonly status: TabStatus
+  readonly reason?: string
+}
+
+export interface TabOpenParams {
+  readonly siteId: SiteId
+  readonly url?: string
+  readonly active?: boolean
+}
+
+export interface TabOpenResult {
+  readonly tabId: number
+}
+
+// --- Direction A: Web AI -> DSH Tools / Subagents ---
+
+export interface ExposedToolSchema {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+}
+
+export interface ToolsListParams {
+  readonly siteId: SiteId
+  readonly tabId: number
+}
+
+export interface ToolsListResult {
+  readonly tools: readonly ExposedToolSchema[]
+}
+
+export interface ToolCallParams {
+  readonly callId: string
+  readonly name: string
+  readonly args: Record<string, unknown>
+  readonly siteId: SiteId
+  readonly tabId: number
+}
+
+export interface ToolCallResult {
+  readonly callId: string
+  readonly content: string
+  readonly isError: boolean
+  readonly truncated?: boolean
+  readonly spillPath?: string
+}
+
+export interface ToolAbortParams {
+  readonly callId: string
+}
+
+// --- Direction B: DSH -> Web AI Subagent ---
+
+export interface WebAttachment {
+  readonly name: string
+  readonly mimeType: string
+  readonly base64: string
+}
+
+export interface WebRunTurnParams {
+  readonly runId: string
+  readonly tabId: number
+  readonly siteId: SiteId
+  readonly prompt: string
+  readonly attachments?: readonly WebAttachment[]
+  readonly newChat?: boolean
+  readonly allowToolLoop?: boolean
+  readonly timeoutMs?: number
+}
+
+export type WebTurnPhase =
+  | 'filling'
+  | 'submitted'
+  | 'generating'
+  | 'waiting_human'
+
+export interface WebProgressEvent {
+  readonly runId: string
+  readonly tabId: number
+  readonly phase: WebTurnPhase
+  readonly detail?: string
+}
+
+export interface WebRunTurnResult {
+  readonly runId: string
+  readonly tabId: number
+  readonly messageId: string
+  readonly text: string
+  readonly stopReason: 'completed' | 'aborted' | 'error' | 'timeout'
+  readonly diagnostic?: string
+}
+
+export interface WebAbortTurnParams {
+  readonly runId: string
+  readonly tabId: number
+}
+
+// --- Runtime Frame Guard ---
+
+export function isWsFrame(value: unknown): value is WsFrame {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  if (record.kind === 'req') {
+    return typeof record.id === 'string' && typeof record.method === 'string'
+  }
+  if (record.kind === 'res') {
+    return typeof record.id === 'string' && typeof record.ok === 'boolean'
+  }
+  if (record.kind === 'event') {
+    return typeof record.topic === 'string' && 'payload' in record
+  }
+  return false
+}
