@@ -68,26 +68,27 @@ function createHarness(config = {}, tools = makeMockTools([
   }
   const agentList = [...(services.agents ?? [baseAgent])]
   const defaultAgent = services.agent ?? agentList[0]
+  const subagentsObj = {
+    registerProvider: (provider) => {
+      registeredProvider = provider
+      return () => {
+        registeredProvider = null
+      }
+    },
+    ...(services.subagentRunner ?? {}),
+  }
   const service = apply(
     {
       tools,
-      subagents: {
-        registerProvider: (provider) => {
-          registeredProvider = provider
-          return () => {
-            registeredProvider = null
-          }
-        },
-        ...(services.subagentRunner ?? {}),
-      },
+      subagents: services.omitSubagentsProperty ? undefined : subagentsObj,
       agents: {
-        currentInitiator: () => services.initiator ?? defaultAgent,
+        currentInitiator: () => (services.initiator === null ? undefined : services.initiator ?? defaultAgent),
         list: () => agentList,
         roots: () => services.rootAgents ?? agentList,
         get: (id) => agentList.find((a) => a.id === id)
           ?? (services.getAgentById ? services.getAgentById(id) : undefined),
       },
-      get: (name) => services[name],
+      get: (name) => (name === 'subagents' && services.omitSubagentsProperty ? subagentsObj : services[name]),
       effect: (cb) => {
         cleanupEffect = cb()
       },
@@ -968,6 +969,131 @@ test('dsh_delegate isolated async job can be cancelled and releases its run', as
     assert.equal(JSON.parse(cancelled.content).status, 'cancelled')
     await sleep(120)
     assert.ok(disposed >= 1, 'cancelled isolated run must be disposed')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 19. Default session resolves to the most recently created root (not oldest).
+// ---------------------------------------------------------------------------
+test('default session picks the most recently created root session', async () => {
+  const oldAgent = { id: 'sess-old', status: 'idle', session: { id: 'sess-old', seq: 900, header: { cwd: 'D:/old', createdAt: 1_700_000_000_000 } } }
+  const newAgent = { id: 'sess-new', status: 'idle', session: { id: 'sess-new', seq: 10, header: { cwd: 'D:/new', createdAt: 1_760_000_000_000 } } }
+  const sessionTitle = { get: (s) => (s?.id === 'sess-new' ? { title: '你好问候' } : { title: '旧会话' }) }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  // roots deliberately oldest-first (reproduces the old roots[last] bug).
+  const harness = createHarness({ allowTools: ['read'] }, tools, { agents: [oldAgent, newAgent], initiator: null, sessionTitle })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-default' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    assert.equal(listed.sessionInfo.sessionId, 'sess-new', 'must pick the newest session, not the oldest')
+    assert.equal(listed.runtimeContext.cwd, 'D:/new')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 20. /api/status exposes defaultSessionId and per-tab boundSessionId.
+// ---------------------------------------------------------------------------
+test('/api/status exposes defaultSessionId and per-tab boundSessionId', async () => {
+  const a1 = { id: 'sess-1', status: 'idle', session: { id: 'sess-1', seq: 5, header: { cwd: 'D:/one', createdAt: 1000 } } }
+  const a2 = { id: 'sess-2', status: 'idle', session: { id: 'sess-2', seq: 6, header: { cwd: 'D:/two', createdAt: 2000 } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools, { agents: [a1, a2], initiator: null })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-status' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42, targetSessionId: 'sess-2' })
+    const res = await fetch('http://' + host + ':' + port + '/api/status')
+    const status = await res.json()
+    assert.equal(status.defaultSessionId, 'sess-2', 'default is the newest-created session')
+    const tab = (status.tabs || []).find((t) => t.tabId === 42)
+    assert.ok(tab)
+    assert.equal(tab.boundSessionId, 'sess-2', 'tab records the last bound targetSessionId')
+    assert.ok((status.sessions || []).some((s) => s.sessionId === 'sess-2' && s.cwd === 'D:/two'))
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 21. Isolated delegate resolves the subagents service via ctx.get('subagents').
+// ---------------------------------------------------------------------------
+test('dsh_delegate isolated resolves subagents through ctx.get fallback', async () => {
+  let started = null
+  const subagentRunner = {
+    list: () => ['spawn'],
+    getProvider: () => ({ name: 'spawn', inheritsParentContext: false }),
+    start: async (name, request) => {
+      started = { name, request }
+      return {
+        id: 'child-get',
+        result: Promise.resolve({ output: [{ type: 'text', text: 'VIA-GET-OK' }], stopReason: 'completed' }),
+        dispose: async () => undefined,
+      }
+    },
+  }
+  const agent = { id: 'sess-A', status: 'idle', session: { id: 'sess-A', header: { cwd: 'D:/alpha' } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness(
+    { allowTools: ['dsh_delegate'] },
+    tools,
+    { agent, subagentRunner, omitSubagentsProperty: true },
+  )
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-iso-get' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const res = await ext.sendReq('tools.call', {
+      callId: 'd-get',
+      name: 'dsh_delegate',
+      args: { task: 'research', mode: 'isolated' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(res.isError, false)
+    assert.match(String(res.content), /VIA-GET-OK/)
+    assert.ok(started && started.name === 'spawn')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 22. Status distinguishes default vs tab-bound session (single current badge).
+// ---------------------------------------------------------------------------
+test('status keeps defaultSessionId distinct from the tab-bound session', async () => {
+  const def = { id: 'sess-default', status: 'idle', session: { id: 'sess-default', seq: 5, header: { cwd: 'D:/def', createdAt: 2000 } } }
+  const bound = { id: 'sess-bound', status: 'idle', session: { id: 'sess-bound', seq: 6, header: { cwd: 'D:/bound', createdAt: 1000 } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools, { agents: [def, bound], initiator: null })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-badge' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42, targetSessionId: 'sess-bound' })
+    const status = await (await fetch('http://' + host + ':' + port + '/api/status')).json()
+    assert.equal(status.defaultSessionId, 'sess-default')
+    const tab = (status.tabs || []).find((t) => t.tabId === 42)
+    assert.equal(tab.boundSessionId, 'sess-bound')
+    // Client rule: tabs>0 -> 当前绑定 only for tab-bound sessions (sess-bound only),
+    // so exactly one badge is rendered even though default differs.
+    const boundIds = new Set((status.tabs || []).map((t) => t.boundSessionId).filter(Boolean))
+    const badgeSessions = (status.sessions || []).filter((s) => boundIds.has(s.sessionId)).map((s) => s.sessionId)
+    assert.deepEqual(badgeSessions, ['sess-bound'])
     ext.close()
   } finally {
     await harness.cleanup()

@@ -40,6 +40,8 @@ export interface FloatingBarCallbacks {
   onGroupsChanged: (groups: Record<ToolGroup, boolean>) => void
   onFoldProcessChange: (enabled: boolean) => void
   onBindSession: (sessionId: string) => void
+  onRefreshSessions: () => void
+  onDrawerOpened?: () => void
   onInjectTools: () => void
   onHandoff: () => void
   onReconnect: () => void
@@ -261,6 +263,7 @@ export function createFloatingBar(
       .bind-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
       .bind-label { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
       #session-select { flex: 1 1 auto; min-width: 0; font: 11px/1.3 inherit; color: var(--fg); background: var(--btn-bg); border: 1px solid var(--btn-border); border-radius: 8px; padding: 3px 6px; max-width: 100%; }
+      #session-refresh { flex: 0 0 auto; padding: 2px 7px; font-size: 12px; line-height: 1.1; border-radius: 8px; }
 
       .pending {
         margin-top: 8px; padding: 8px; border-radius: 8px;
@@ -304,6 +307,7 @@ export function createFloatingBar(
         <div class="bind-row">
           <span class="bind-label">绑定会话</span>
           <select id="session-select" title="选择要绑定的 DSH 会话；自动跟随 = 当前活跃会话"></select>
+          <button id="session-refresh" title="刷新会话列表">↻</button>
         </div>
         <div class="perm-head">
           <span class="groups-title" id="groups-title">DSH 工具权限</span>
@@ -349,6 +353,7 @@ export function createFloatingBar(
   const foldToggle = q<HTMLButtonElement>('fold-toggle')
   const siteLabel = q<HTMLDivElement>('site-label')
   const sessionSelect = q<HTMLSelectElement>('session-select')
+  const sessionRefresh = q<HTMLButtonElement>('session-refresh')
 
   const logs: LogEntry[] = []
   let permissionMode: PermissionMode = 'ask'
@@ -740,7 +745,17 @@ export function createFloatingBar(
     persistTheme(next)
   })
 
-  expandBtn.addEventListener('click', () => openDrawer(!drawerOpen))
+  expandBtn.addEventListener('click', () => {
+    const next = !drawerOpen
+    openDrawer(next)
+    if (next) {
+      try {
+        callbacks.onDrawerOpened?.()
+      } catch {
+        // ignore
+      }
+    }
+  })
 
   clearBtn.addEventListener('click', () => {
     logs.length = 0
@@ -863,6 +878,13 @@ export function createFloatingBar(
     setConnected(connectedState)
     try {
       callbacks.onBindSession(sessionSelect.value)
+    } catch {
+      // ignore
+    }
+  })
+  sessionRefresh.addEventListener('click', () => {
+    try {
+      callbacks.onRefreshSessions()
     } catch {
       // ignore
     }

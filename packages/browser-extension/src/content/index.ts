@@ -138,7 +138,10 @@ function bootstrapContentScript(): void {
         },
       })
       .then((res) => {
-        if (res && typeof res.connected === 'boolean') ui.setConnected(res.connected)
+        if (res && typeof res.connected === 'boolean') {
+          ui.setConnected(res.connected)
+          if (res.connected) void fetchToolsList(false)
+        }
       })
       .catch(() => undefined)
   }
@@ -278,6 +281,12 @@ function bootstrapContentScript(): void {
       targetSessionId = sessionId || ''
       persistBinding(targetSessionId)
       ui.appendLog(targetSessionId ? '已绑定 DSH 会话 ' + targetSessionId : '已切换为自动跟随活跃会话', 'idle')
+      void fetchToolsList(false)
+    },
+    onRefreshSessions() {
+      void fetchToolsList(false)
+    },
+    onDrawerOpened() {
       void fetchToolsList(false)
     },
     onInjectTools() {

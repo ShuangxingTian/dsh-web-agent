@@ -45,7 +45,7 @@ export interface DshAgent {
   readonly session?: {
     readonly id?: string
     readonly seq?: number
-    readonly header?: { readonly cwd?: string }
+    readonly header?: { readonly cwd?: string; readonly createdAt?: number }
     snapshotEvents?(): readonly DshSessionEventLike[]
   }
   readonly ctx?: {
@@ -218,6 +218,8 @@ export interface ToolBridgeOptions {
   readonly getAgent?: () => DshAgent | undefined
   /** DSH-native subagents service: waits for main-agent children and runs isolated one-shot children. */
   readonly subagents?: DshSubagentRunner
+  /** Late resolver for the subagents service (ctx.subagents ?? ctx.get('subagents')). */
+  readonly getSubagents?: () => DshSubagentRunner | undefined
   /** Expose the synchronous `dsh_delegate` main-agent delegation tool to web AI sessions (default: true). */
   readonly enableMainAgentDelegate?: boolean
   /** Live DSH skill registry (`ctx.skills`), used for the catalog and `dsh_get_skill`. */
@@ -234,6 +236,8 @@ export interface ToolBridgeOptions {
   readonly getAgentById?: (sessionId: string) => DshAgent | undefined
   /** Live session-title service (ctx.sessionTitle), used for session labels. */
   readonly sessionTitle?: DshSessionTitleService
+  /** Called whenever a tools.list/tools.call resolves a tab's bound DSH session. */
+  readonly onSessionBound?: (clientId: string, tabId: number, sessionId: string) => void
   /**
    * Provider names excluded from dsh_delegate isolated mode (default: ['web-ai'])
    * so an isolated delegation never recurses back into the browser provider.
@@ -538,7 +542,7 @@ async function executeIsolatedDelegation(
 ): Promise<{ text: string; isError: boolean }> {
   if (!subagents?.start) {
     return {
-      text: 'ISOLATED_UNAVAILABLE: no DSH native subagents service (ctx.subagents.start) is available; use mode="session" instead.',
+      text: 'ISOLATED_UNAVAILABLE: DSH native subagents service is unavailable (resolved via ctx.subagents ?? ctx.get("subagents"); expected start(name, request)); use mode="session" instead.',
       isError: true,
     }
   }
@@ -913,7 +917,7 @@ export function attachToolBridge(
     args: Record<string, unknown> | undefined,
   ): Promise<void> => {
     try {
-      const delegated = await executeMainAgentDelegation(agent, options.subagents, args, job.controller.signal, {
+      const delegated = await executeMainAgentDelegation(agent, options.subagents ?? options.getSubagents?.(), args, job.controller.signal, {
         isolatedProviderExclude: options.isolatedProviderExclude,
       })
       job.text = delegated.text
@@ -1227,6 +1231,7 @@ export function attachToolBridge(
       const agent = resolveAgent(params?.targetSessionId)
       const snapshot = await collectSnapshot(agent)
       snapshots.set(snapshotKey(clientId, params.tabId), snapshot)
+      if (agent) options.onSessionBound?.(clientId, params.tabId, agent.id)
 
       // `run_code` is never exposed for direct top-level invocation: doing so on
       // an idle agent writes tool/ptc-dispatch-* outside an open turn and corrupts
@@ -1301,6 +1306,7 @@ export function attachToolBridge(
           isError: true,
         }
       }
+      options.onSessionBound?.(clientId, params.tabId, agent.id)
 
       const controller = new AbortController()
       activeCalls.set(params.callId, { controller, clientId, sessionId: agent.id })
@@ -1371,7 +1377,7 @@ export function attachToolBridge(
           }
           const delegated = await executeMainAgentDelegation(
             agent,
-            options.subagents,
+            options.subagents ?? options.getSubagents?.(),
             params.args,
             controller.signal,
             { isolatedProviderExclude: options.isolatedProviderExclude },

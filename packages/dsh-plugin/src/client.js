@@ -114,6 +114,32 @@ window.__ModuleLoader__.load({
       const sessions = (status && status.sessions) || [];
       const isConnected = connectedClients.length > 0;
       const gatewayUrl = (status && status.gatewayUrl) || 'ws://127.0.0.1:18765';
+      const defaultSessionId = (status && status.defaultSessionId) || '';
+      const sessionById = new Map(sessions.map((s) => [s.sessionId, s]));
+      const workspaceName = (cwd) => {
+        if (!cwd) return '';
+        const parts = String(cwd).replace(/\\/g, '/').split('/').filter(Boolean);
+        return parts.length > 0 ? parts[parts.length - 1] : '';
+      };
+      const boundSessionIds = new Set(tabs.map((t) => t.boundSessionId).filter(Boolean));
+      const hasTabs = tabs.length > 0;
+      const sessionBadge = (sessionId) => {
+        if (hasTabs) {
+          return boundSessionIds.has(sessionId)
+            ? { text: '当前绑定', color: '#2ea043', bg: 'rgba(46,160,67,0.16)', border: '2px solid #2ea043' }
+            : null;
+        }
+        if (defaultSessionId && sessionId === defaultSessionId) {
+          return { text: '默认目标', color: '#6e7781', bg: 'rgba(128,128,128,0.16)', border: '1px dashed rgba(128,128,128,0.45)' };
+        }
+        return null;
+      };
+      const sessionLabel = (sessionId) => {
+        const s = sessionById.get(sessionId);
+        const title = (s && s.title) || sessionId || '(未绑定)';
+        const ws = s ? workspaceName(s.cwd) : '';
+        return ws ? title + '（' + ws + '）' : title;
+      };
 
       return h(
         'div',
@@ -330,15 +356,16 @@ window.__ModuleLoader__.load({
           : h(
               'div',
               { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '16px' } },
-              ...sessions.map((session) =>
-                h(
+              ...sessions.map((session) => {
+                const badge = sessionBadge(session.sessionId)
+                return h(
                   'div',
                   {
                     key: session.sessionId,
                     style: {
                       padding: '8px 10px',
                       borderRadius: '8px',
-                      border: '1px solid var(--color-border, rgba(128,128,128,0.2))',
+                      border: badge ? badge.border : '1px solid var(--color-border, rgba(128,128,128,0.2))',
                       background: 'var(--color-bg-secondary, rgba(128,128,128,0.04))',
                       display: 'flex',
                       flexDirection: 'column',
@@ -347,15 +374,35 @@ window.__ModuleLoader__.load({
                   },
                   h(
                     'div',
-                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
                     h(
-                      'strong',
-                      { style: { fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                      session.title || session.sessionId,
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
+                      h(
+                        'strong',
+                        { style: { fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                        session.title || session.sessionId,
+                      ),
+                      badge &&
+                        h(
+                          'span',
+                          {
+                            style: {
+                              flex: '0 0 auto',
+                              fontSize: '10px',
+                              padding: '1px 6px',
+                              borderRadius: '999px',
+                              background: badge.bg,
+                              color: badge.color,
+                              whiteSpace: 'nowrap',
+                            },
+                          },
+                          badge.text,
+                        ),
                     ),
                     h(
                       'span',
-                      { style: { fontSize: '11px', color: session.status === 'running' ? '#d29922' : '#2ea043' } },
+                      { style: { fontSize: '11px', color: session.status === 'running' ? '#d29922' : '#2ea043', flex: '0 0 auto' } },
                       session.status || 'idle',
                     ),
                   ),
@@ -372,8 +419,8 @@ window.__ModuleLoader__.load({
                     },
                     session.cwd || '(未知工作区)',
                   ),
-                ),
-              ),
+                )
+              }),
             ),
 
         // Active tabs list
@@ -441,6 +488,19 @@ window.__ModuleLoader__.load({
                       },
                     },
                     tab.url,
+                  ),
+                  h(
+                    'div',
+                    {
+                      style: {
+                        fontSize: '11px',
+                        color: '#2ea043',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      },
+                    },
+                    '绑定会话：' + sessionLabel(tab.boundSessionId || defaultSessionId),
                   ),
                 ),
               ),

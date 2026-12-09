@@ -123,7 +123,7 @@ function resolveAgentFromContext(ctx: CordisLikeContext, targetSessionId?: strin
   try {
     const list = [...(agents.list?.() ?? [])]
     if (list.length > 0) {
-      // Prefer a non-child (root) agent; fall back to the last live agent.
+      // Prefer a non-child (root) agent; fall back to any live agent.
       const roots = list.filter((agent) => {
         const record = agent as unknown as Record<string, unknown>
         const parentId = record.parentId
@@ -131,9 +131,20 @@ function resolveAgentFromContext(ctx: CordisLikeContext, targetSessionId?: strin
         if (record.isRoot === false) return false
         return true
       })
-      const running = roots.filter((agent) => agent.status === 'running')
-      if (running.length > 0) return running[running.length - 1]
-      return roots.length > 0 ? roots[roots.length - 1] : list[list.length - 1]
+      const pool = roots.length > 0 ? roots : list
+      // Prefer a running session; otherwise the most recently created session
+      // (then the most events). Never fall back to an old dormant session.
+      const running = pool.filter((agent) => agent.status === 'running')
+      const candidates = running.length > 0 ? running : pool
+      const created = (agent: DshAgent): number => agent.session?.header?.createdAt ?? 0
+      const seq = (agent: DshAgent): number => agent.session?.seq ?? 0
+      let best = candidates[0]
+      for (const agent of candidates.slice(1)) {
+        if (created(agent) > created(best) || (created(agent) === created(best) && seq(agent) > seq(best))) {
+          best = agent
+        }
+      }
+      return best
     }
   } catch {
     // ignore: agent registry unavailable
@@ -199,6 +210,16 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     maxConcurrentPerSite: config.maxConcurrentPerSite,
     leaseTimeoutMs: config.leaseTimeoutMs,
   })
+  // Last DSH session each browser tab bound to (by numeric tabId).
+  const boundSessionByTab = new Map<number, string>()
+
+  // Resolve the DSH subagents service robustly: Cordis mounts it as `subagents`,
+  // but in some host compositions only ctx.get('subagents') resolves it.
+  const resolveSubagents = (): DshSubagentRunner | undefined =>
+    (ctx.subagents ?? ctx.get?.('subagents')) as DshSubagentRunner | undefined
+  const subagentsRaw = (ctx.subagents ?? ctx.get?.('subagents')) as
+    | (DshSubagentsService & DshSubagentRunner)
+    | undefined
 
   const unregRegister = gateway.handle<TabRegisterParams, { ok: true }>(
     'tab.register',
@@ -246,8 +267,12 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         getAgent: () => resolveAgentFromContext(ctx),
         listAgents: () => listRootAgents(ctx),
         getAgentById: (sessionId) => resolveAgentFromContext(ctx, sessionId),
+        onSessionBound: (_clientId, tabId, sessionId) => {
+          boundSessionByTab.set(tabId, sessionId)
+        },
         sessionTitle: ctx.get?.('sessionTitle') as DshSessionTitleService | undefined,
-        subagents: ctx.subagents as DshSubagentRunner | undefined,
+        subagents: subagentsRaw,
+        getSubagents: resolveSubagents,
         isolatedProviderExclude: [config.subagentProviderName ?? 'web-ai'],
         skills: ctx.get?.('skills') as DshSkillsService | undefined,
         sandboxPolicy: ctx.get?.('sandboxPolicy') as DshSandboxPolicyService | undefined,
@@ -289,8 +314,8 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     },
   )
 
-  const unregSubagent = ctx.subagents
-    ? ctx.subagents.registerProvider(subagentProvider)
+  const unregSubagent = subagentsRaw?.registerProvider
+    ? subagentsRaw.registerProvider(subagentProvider)
     : () => undefined
 
   const getBridgeStatus = () => {
@@ -298,11 +323,13 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     return {
       gatewayUrl: addr ? `ws://${addr.host}:${addr.port}` : '',
       connectedClients: gateway.connectedClients,
+      defaultSessionId: resolveAgentFromContext(ctx)?.id ?? '',
       tabs: tabs.list().map((t) => ({
         tabId: t.tabId,
         siteId: t.siteId,
         url: t.url,
         status: t.status,
+        boundSessionId: boundSessionByTab.get(t.tabId) ?? resolveAgentFromContext(ctx)?.id ?? '',
       })),
       sessions: summarizeSessions(ctx),
     }
