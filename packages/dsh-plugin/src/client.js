@@ -127,6 +127,17 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer);
       }, [fetchStatus]);
 
+      useEffect(() => {
+        if (openMenu === null) return undefined;
+        const onDocDown = (ev) => {
+          const target = ev.target;
+          if (target && typeof target.closest === 'function' && target.closest('[data-session-menu]')) return;
+          setOpenMenu(null);
+        };
+        document.addEventListener('mousedown', onDocDown);
+        return () => document.removeEventListener('mousedown', onDocDown);
+      }, [openMenu]);
+
       const handleLaunchSession = useCallback(
         async (siteId, sessionId) => {
           setLaunchingKey(sessionId + ':' + siteId);
@@ -150,25 +161,6 @@ window.__ModuleLoader__.load({
         [fetchStatus],
       );
 
-      const focusBoundTab = useCallback(
-        async (siteId) => {
-          setError(null);
-          try {
-            const res = await fetch(DEFAULT_API_BASE + '/api/launch', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ site: siteId }),
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
-            setOpenMenu(null);
-            setTimeout(() => void fetchStatus(), 800);
-          } catch (err) {
-            setError(err instanceof Error ? err.message : '聚焦标签页失败');
-          }
-        },
-        [fetchStatus],
-      );
 
       const dismissSession = useCallback((session) => {
         setDismissed((prev) => {
@@ -206,9 +198,7 @@ window.__ModuleLoader__.load({
         const bound = tabsForSession(session.sessionId);
         const isLinked = bound.length > 0;
         const primarySite = isLinked ? bound[0].siteId : '';
-        const label = isLinked
-          ? platformName(primarySite) + (bound.length > 1 ? ' +' + (bound.length - 1) : '')
-          : '未连接';
+        const label = isLinked ? platformName(primarySite) : '未连接';
         const isOpen = openMenu === session.sessionId;
         const statusButton = h(
           'button',
@@ -217,57 +207,41 @@ window.__ModuleLoader__.load({
             title: isLinked ? '已连接，点击选择平台或操作' : '未连接，点击选择要启动的平台',
             onClick: () => setOpenMenu(isOpen ? null : session.sessionId),
             style: {
-              display: 'flex',
+              display: 'inline-flex',
               alignItems: 'center',
-              gap: '5px',
+              justifyContent: 'space-between',
+              gap: '6px',
+              minWidth: '108px',
+              boxSizing: 'border-box',
               cursor: 'pointer',
-              border: '1px solid var(--color-border, rgba(128,128,128,0.3))',
+              border: isLinked ? '1px solid rgba(46,160,67,0.55)' : '1px solid var(--color-border, rgba(128,128,128,0.3))',
               borderRadius: '999px',
-              background: 'transparent',
+              background: isLinked ? 'rgba(46,160,67,0.12)' : 'transparent',
               color: 'inherit',
-              padding: '2px 8px',
+              padding: '4px 10px',
               fontSize: '11px',
               whiteSpace: 'nowrap',
             },
           },
-          h('span', {
-            style: {
-              width: '7px',
-              height: '7px',
-              borderRadius: '50%',
-              background: isLinked ? '#2ea043' : '#f85149',
-              display: 'inline-block',
-              flex: '0 0 auto',
-            },
-          }),
-          h('span', null, label),
-          h('span', { style: { opacity: 0.6, fontSize: '9px' } }, '▾'),
+          h(
+            'span',
+            { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0 } },
+            h('span', {
+              style: {
+                width: '7px',
+                height: '7px',
+                borderRadius: '50%',
+                background: isLinked ? '#2ea043' : '#f85149',
+                display: 'inline-block',
+                flex: '0 0 auto',
+              },
+            }),
+            h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label),
+          ),
+          h('span', { style: { opacity: 0.6, fontSize: '9px', flex: '0 0 auto' } }, '▾'),
         );
 
         const menuItems = [];
-        if (isLinked) {
-          menuItems.push(
-            h(
-              'button',
-              {
-                key: 'focus',
-                type: 'button',
-                onClick: () => void focusBoundTab(bound[0].siteId),
-                style: {
-                  textAlign: 'left',
-                  cursor: 'pointer',
-                  padding: '4px 8px',
-                  borderRadius: '6px',
-                  border: '1px solid transparent',
-                  background: 'transparent',
-                  color: 'inherit',
-                  fontSize: '12px',
-                },
-              },
-              '聚焦已连标签页（' + platformName(bound[0].siteId) + '）',
-            ),
-          );
-        }
         PLATFORMS.forEach((p) => {
           const already = bound.some((t) => t.siteId === p.id);
           menuItems.push(
@@ -278,18 +252,26 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 disabled: launchingKey !== null,
                 onClick: () => void handleLaunchSession(p.id, session.sessionId),
+                onMouseEnter: (e) => { e.currentTarget.style.background = 'var(--color-bg-secondary, rgba(128,128,128,0.10))'; },
+                onMouseLeave: (e) => { e.currentTarget.style.background = 'transparent'; },
                 style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  width: '100%',
+                  boxSizing: 'border-box',
                   textAlign: 'left',
                   cursor: launchingKey !== null ? 'wait' : 'pointer',
-                  padding: '4px 8px',
+                  padding: '5px 8px',
                   borderRadius: '6px',
                   border: '1px solid transparent',
-                  background: launchingKey === session.sessionId + ':' + p.id ? 'var(--color-bg-secondary, rgba(128,128,128,0.08))' : 'transparent',
+                  background: launchingKey === session.sessionId + ':' + p.id ? 'var(--color-bg-secondary, rgba(128,128,128,0.10))' : 'transparent',
                   color: 'inherit',
                   fontSize: '12px',
                 },
               },
-              p.name + (already ? '（已连）' : ''),
+              h('span', null, p.name),
+              already && h('span', { style: { color: '#2ea043', fontSize: '11px', flex: '0 0 auto' } }, '✓'),
             ),
           );
         });
@@ -331,6 +313,7 @@ window.__ModuleLoader__.load({
               display: 'flex',
               flexDirection: 'column',
               gap: '2px',
+              overflow: 'visible',
             },
           },
           h(
@@ -350,9 +333,36 @@ window.__ModuleLoader__.load({
                 session.cwd || '(未知工作区)',
               ),
             ),
-            statusButton,
+            h(
+              'div',
+              { 'data-session-menu': '1', style: { position: 'relative', display: 'inline-flex', flexShrink: 0 } },
+              statusButton,
+              isOpen &&
+                h(
+                  'div',
+                  {
+                    style: {
+                      position: 'absolute',
+                      top: 'calc(100% + 4px)',
+                      left: 0,
+                      right: 0,
+                      width: '100%',
+                      boxSizing: 'border-box',
+                      zIndex: 30,
+                      background: 'var(--color-bg-primary, var(--color-bg-secondary, #ffffff))',
+                      border: '1px solid var(--color-border, rgba(128,128,128,0.28))',
+                      borderRadius: '10px',
+                      boxShadow: '0 8px 24px rgba(0,0,0,0.18)',
+                      padding: '4px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '2px',
+                    },
+                  },
+                  ...menuItems,
+                ),
+            ),
           ),
-          isOpen && h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px', paddingTop: '4px', borderTop: '1px dashed var(--color-border, rgba(128,128,128,0.18))' } }, ...menuItems),
         );
       };
 
