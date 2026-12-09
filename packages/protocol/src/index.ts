@@ -15,7 +15,6 @@ export type TabStatus =
 
 export interface SiteCapabilities {
   readonly fileUpload: boolean
-  readonly stopGeneration: boolean
   readonly newChat: boolean
 }
 
@@ -232,6 +231,31 @@ export interface ToolAbortParams {
   readonly callId: string
   /** Session the aborted call was targeting (advisory routing hint). */
   readonly targetSessionId?: string
+}
+
+// --- Direction B: DSH -> Web AI Subagent (slim turn protocol) ---
+
+export interface WebRunTurnParams {
+  readonly runId: string
+  readonly tabId: number
+  readonly siteId: SiteId
+  readonly prompt: string
+  readonly newChat?: boolean
+  readonly timeoutMs?: number
+}
+
+export interface WebRunTurnResult {
+  readonly runId: string
+  readonly tabId: number
+  readonly messageId: string
+  readonly text: string
+  readonly stopReason: 'completed' | 'aborted' | 'error' | 'timeout'
+  readonly diagnostic?: string
+}
+
+export interface WebAbortTurnParams {
+  readonly runId: string
+  readonly tabId: number
 }
 
 // --- Runtime Frame Guard ---

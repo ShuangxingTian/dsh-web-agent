@@ -5,12 +5,13 @@
  * background communication goes through the shared MSG constants.
  */
 
-import type { TabStatus, ToolsListResult } from '@dsh-web-agent/protocol'
+import type { TabStatus, ToolsListResult, WebAbortTurnParams, WebRunTurnParams } from '@dsh-web-agent/protocol'
 import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/index.js'
 import { MSG, type ReconnectResponse, type TabRegisterResponse, type ToolsCallResponse, type ToolsListResponse } from '../shared/messages.js'
 import { createFloatingBar } from '../ui/floating-bar.js'
 import { buildHandoffPrompt, buildToolsSystemPrompt } from './prompt-builder.js'
 import { ToolRunner, type ToolRunnerRpc } from './tool-runner.js'
+import { TurnExecutor } from './turn-executor.js'
 import { PERMISSION_LABELS, filterToolsByGroups } from './tool-policy.js'
 
 function bootstrapContentScript(): void {
@@ -108,6 +109,12 @@ function bootstrapContentScript(): void {
     },
   })
 
+  const turnExecutor = new TurnExecutor({
+    adapter,
+    reportState,
+    setStatus: (text, level, recordLog) => ui.setStatus(text, level, recordLog),
+  })
+
   runner = new ToolRunner({
     adapter,
     rpc,
@@ -115,6 +122,7 @@ function bootstrapContentScript(): void {
     getTargetSessionId: () => targetSessionId,
     getPathname: () => window.location.pathname,
     reportState,
+    isTurnActive: () => turnExecutor.isRunning(),
   })
 
   // Default to "not connected" until the background confirms the real WS state
@@ -202,7 +210,7 @@ function bootstrapContentScript(): void {
   }, 400)
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    const msg = message as { type?: string; connected?: unknown; targetSessionId?: unknown }
+    const msg = message as { type?: string; connected?: unknown; targetSessionId?: unknown; params?: unknown }
     if (msg.type === MSG.BindSession) {
       if (typeof msg.targetSessionId === 'string') applyBoundSession(msg.targetSessionId)
       sendResponse({ ok: true })
@@ -213,6 +221,24 @@ function bootstrapContentScript(): void {
         ui.setConnected(msg.connected)
         if (msg.connected) registerCurrentTab()
       }
+      sendResponse({ ok: true })
+      return false
+    }
+    if (msg.type === MSG.WebRunTurn) {
+      const params = msg.params as WebRunTurnParams
+      // Acknowledge immediately; report completion separately so the background
+      // never keeps a long-lived async message channel open.
+      sendResponse({ accepted: true })
+      void turnExecutor.runTurn(params).then((result) => {
+        void chrome.runtime
+          .sendMessage({ type: MSG.WebTurnDone, payload: { runId: params.runId, result } })
+          .catch(() => undefined)
+      })
+      return false
+    }
+    if (msg.type === MSG.WebAbortTurn) {
+      const params = msg.params as WebAbortTurnParams
+      turnExecutor.abortRun(params.runId)
       sendResponse({ ok: true })
       return false
     }

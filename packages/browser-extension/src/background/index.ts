@@ -16,9 +16,13 @@ import type {
   ToolCallResult,
   ToolsListParams,
   ToolsListResult,
+  WebAbortTurnParams,
+  WebRunTurnParams,
+  WebRunTurnResult,
 } from '@dsh-web-agent/protocol'
 import { MSG } from '../shared/messages.js'
 import { WsClient, type GatewayConfigStore, type StoredGatewayConfig } from './ws-client.js'
+import { TurnRouter } from './turn-router.js'
 
 const STORAGE_KEY = 'dsh_web_agent_gateway'
 const CLIENT_ID_KEY = 'dsh_client_id'
@@ -135,6 +139,13 @@ const wsClient = new WsClient({
   onAuthenticated: syncRegisteredTabs,
 })
 
+const turnRouter = new TurnRouter({
+  sendToTab: (tabId, message) => chrome.tabs.sendMessage(tabId, message),
+  keepalive: () => {
+    void chrome.storage.local.get('__dsh_keepalive').catch(() => undefined)
+  },
+})
+
 wsClient.onRequest(async (method, params) => {
   if (method === 'tab.open') {
     const openParams = params as TabOpenParams
@@ -166,6 +177,12 @@ wsClient.onRequest(async (method, params) => {
     if (tabId === undefined) throw new Error('tab.focus requires tabId when newTab is not true')
     await chrome.tabs.update(tabId, { active: true })
     return { ok: true }
+  }
+  if (method === 'web.run_turn') {
+    return turnRouter.runTurn(params as WebRunTurnParams)
+  }
+  if (method === 'web.abort_turn') {
+    return turnRouter.abortTurn(params as WebAbortTurnParams)
   }
   throw { code: 'UNKNOWN_METHOD', message: `Unknown extension method: ${method}` }
 })
@@ -296,6 +313,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((ok) => sendResponse({ ok }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
     return true
+  }
+
+  if (msg.type === MSG.WebTurnDone) {
+    const payload = msg.payload as { runId?: string; result?: WebRunTurnResult }
+    const runId = payload?.runId
+    if (!runId) {
+      sendResponse({ ok: false, error: 'missing runId' })
+      return false
+    }
+    turnRouter.complete(runId, payload.result as WebRunTurnResult)
+    sendResponse({ ok: true })
+    return false
   }
 
   return false

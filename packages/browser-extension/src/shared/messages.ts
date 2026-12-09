@@ -13,6 +13,9 @@ import type {
   ToolCallResult,
   ToolsListParams,
   ToolsListResult,
+  WebAbortTurnParams,
+  WebRunTurnParams,
+  WebRunTurnResult,
 } from '@dsh-web-agent/protocol'
 
 export const MSG = {
@@ -26,6 +29,10 @@ export const MSG = {
   // background service worker -> content script
   ConnectionState: 'bg:connection_state',
   BindSession: 'bg:bind_session',
+  // Direction B: DSH -> webpage AI turn execution
+  WebRunTurn: 'dsh:web.run_turn',
+  WebAbortTurn: 'dsh:web.abort_turn',
+  WebTurnDone: 'content:web.turn_done',
 } as const
 
 export type MsgType = (typeof MSG)[keyof typeof MSG]
@@ -60,8 +67,11 @@ export type ContentToBgMessage =
   | { readonly type: typeof MSG.ToolsCall; readonly payload: Omit<ToolCallParams, 'tabId'> }
   | { readonly type: typeof MSG.ToolsAbort; readonly payload: ToolAbortParams }
   | { readonly type: typeof MSG.Reconnect }
+  | { readonly type: typeof MSG.WebTurnDone; readonly payload: { readonly runId: string; readonly result: WebRunTurnResult } }
 
 /** Every message the background worker may send to a content script. */
 export type BgToContentMessage =
   | { readonly type: typeof MSG.ConnectionState; readonly connected: boolean }
   | { readonly type: typeof MSG.BindSession; readonly targetSessionId: string }
+  | { readonly type: typeof MSG.WebRunTurn; readonly params: WebRunTurnParams }
+  | { readonly type: typeof MSG.WebAbortTurn; readonly params: WebAbortTurnParams }

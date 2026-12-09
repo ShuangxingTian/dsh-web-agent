@@ -7,6 +7,7 @@
         port: 18765
         maxConcurrentPerSite: 1
         leaseTimeoutMs: 240000
+        defaultTurnTimeoutMs: 180000
         extensionDir: 'D:/code/dsh-web-agent/packages/browser-extension'
         # Full workspace allowlist (run_code and raw subagent spawning are always denied by the plugin).
         allowTools:
@@ -36,3 +37,11 @@
           - lsp*
           - mcp_*
           - mcp__*
+    - id: web-ai-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: web-ai
+        toolName: web_ai_subagent
+        agentPreset: gemini
+        allowedAgentPresets: [gemini, chatgpt, deepseek, claude]
+        maxDepth: 2

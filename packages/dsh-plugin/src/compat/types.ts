@@ -235,3 +235,40 @@ export interface AgentRegistryLike {
   roots?(): readonly DshAgent[]
   get?(sessionId: string): DshAgent | undefined
 }
+
+/** Start-request shape handed to a DSH subagent provider (e.g. web-ai). */
+export interface DshSubagentStartRequest {
+  readonly cwd: string
+  readonly agentPreset?: string
+  readonly label?: string
+  readonly prompt: readonly DshContentBlock[]
+  readonly signal: AbortSignal
+  readonly maxDepth?: number
+}
+
+export interface DshSubagentResult {
+  readonly output: readonly DshContentBlock[]
+  readonly diagnostic?: string
+  readonly stopReason: 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal'
+}
+
+export interface DshSubagentRun {
+  readonly id: string
+  readonly result: Promise<DshSubagentResult>
+  dispose(): Promise<void>
+}
+
+export interface DshSubagentProvider {
+  readonly name: string
+  readonly capabilities: {
+    readonly agentOptions: boolean
+    readonly outputSchema: boolean
+    readonly depthLimit: boolean
+  }
+  readonly inheritsParentContext: boolean
+  start(request: DshSubagentStartRequest): Promise<DshSubagentRun>
+}
+
+export interface DshSubagentsService {
+  registerProvider(provider: DshSubagentProvider): () => void
+}

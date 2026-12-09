@@ -4,6 +4,7 @@ import type {
   DshAgent,
   DshSubagentActivationSpec,
   DshSubagentRunner,
+  DshSubagentProvider,
   DshSubagentRunnerProvider,
   DshSubagentRunnerRun,
 } from './types.js'
@@ -197,6 +198,23 @@ export async function waitForTreeWork(
     // ignore
   }
   return false
+}
+
+export function registerSubagentProvider(
+  facade: SubagentsFacade,
+  provider: DshSubagentProvider,
+): () => void {
+  const service = facade.service as unknown as
+    | { registerProvider?: (p: DshSubagentProvider) => () => void }
+    | undefined
+  try {
+    if (typeof service?.registerProvider === 'function') {
+      return service.registerProvider(provider)
+    }
+  } catch {
+    // ignore
+  }
+  return () => {}
 }
 
 // ---------------------------------------------------------------------------

@@ -21,10 +21,11 @@ dsh-web-agent/
     ├── dsh-plugin/                  # 可通过 dsh plugin 安装的 Cordis 插件包
     │   ├── cordis.patch.yml
     │   └── src/
-    │       ├── index.ts             # Cordis 插件入口（注册网关、工具桥）
+    │       ├── index.ts             # Cordis 插件入口（注册网关、工具桥、外部 Subagent）
     │       ├── gateway.ts           # 127.0.0.1 WS Server + Token 握手 + 双向 RPC
     │       ├── tab-pool.ts          # Tab 注册表、独占锁、站点路由与并发控制
     │       ├── tool-bridge.ts       # 方向 A：ctx.tools 映射与 spill 截断（规划中）
+    │       ├── web-subagent.ts        # 方向 B：外部 SubagentProvider + 网页轮次执行器
     │       └── launcher.ts          # 独立 Edge/Chrome Profile 启动器（规划中）
     └── browser-extension/           # 极薄 MV3 扩展（WS 客户端 + 多站 DOM 适配器）
         └── src/
@@ -33,7 +34,7 @@ dsh-web-agent/
             │   └── registry.ts      # 多站点 URL 匹配与注册表
             ├── background/index.ts  # MV3 Service Worker：WS 客户端 + 连接状态广播
             └── content/
-                ├── index.ts         # 内容脚本入口：桥接开关 / 方向 A 监听
+                ├── index.ts         # 内容脚本入口：桥接开关 / 方向 A 监听 / 方向 B 轮次执行
                 ├── floating-bar.ts  # 悬浮条：连接灯、拖拽、桥接与审批按钮
                 ├── prompt-builder.ts# 紧凑工具签名提示词
                 └── tool-parser.ts   # 工具调用块解析与结果回填格式化
@@ -60,13 +61,14 @@ dsh-web-agent/
 
 | Method | 说明 |
 |---|---|
+| `web.run_turn` | 借用空闲标签页下发单轮提示词（可选新建对话），等待流式生成稳定后返回文本 |
+| `web.abort_turn` | DSH `AbortSignal` 触发时，指示扩展停止网页端生成并释放 Tab 锁 |
 | `tab.open` | 按需打开指定站点的空闲标签页 |
 | `tab.focus` | 新建标签页或将已有标签页置前聚焦（可携带预绑定 DSH 会话） |
 
 ### 3.3 实时事件（`event`）
 
 - `tab.state`：标签页状态变化（`idle` / `busy` / `waiting_human` / `selector_broken` / `logged_out`）。
-- `web.progress`：方向 B 执行进度（`filling` / `submitted` / `generating` / `waiting_human`）。
 - 扩展内部消息：`content:tab.register` 的响应携带 `connected`（真实 WS 鉴权状态）；WS 鉴权成功或断连时，background 向所有已注册标签页推送 `bg:connection_state { connected }`，驱动悬浮条连接灯。
 
 ## 4. 多站适配器与抗改版策略

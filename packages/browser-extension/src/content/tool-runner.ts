@@ -64,6 +64,8 @@ export interface ToolRunnerDeps {
   /** Current chat pathname, for anti-crosstalk checks. */
   readonly getPathname: () => string
   readonly reportState: (status: TabStatus) => void
+  /** True while a Direction-B turn runs; the watcher defers to it. */
+  readonly isTurnActive?: () => boolean
   readonly sleep?: (ms: number) => Promise<void>
   readonly now?: () => number
 }
@@ -178,7 +180,7 @@ export class ToolRunner {
 
   /** One watcher tick: detect a completed assistant message with tool calls. */
   pollOnce(): void {
-    if (this.running || this.pendingCalls !== null) {
+    if (this.running || this.pendingCalls !== null || this.deps.isTurnActive?.()) {
       return
     }
     const snap = this.adapter.readLatestResponse()

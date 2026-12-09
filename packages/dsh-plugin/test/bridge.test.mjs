@@ -185,7 +185,7 @@ function tabInfo(tabId, siteId = 'gemini') {
     siteId,
     url: 'https://gemini.google.com/app',
     status: 'idle',
-    capabilities: { fileUpload: true, stopGeneration: true, newChat: true },
+    capabilities: { fileUpload: true, newChat: true },
   }
 }
 
@@ -251,7 +251,7 @@ test('default read-only allowlist exposes only read tools and blocks write/termi
         siteId: 'gemini',
         url: 'https://gemini.google.com/app',
         status: 'idle',
-        capabilities: { fileUpload: true, stopGeneration: true, newChat: true },
+        capabilities: { fileUpload: true, newChat: true },
       },
     })
 
@@ -312,7 +312,7 @@ test('a socket disconnect removes that client\u2019s tabs and releases their loc
         siteId: 'gemini',
         url: 'https://gemini.google.com/app',
         status: 'idle',
-        capabilities: { fileUpload: true, stopGeneration: true, newChat: true },
+        capabilities: { fileUpload: true, newChat: true },
       },
     })
     assert.equal(harness.service.tabs.list().length, 1)
