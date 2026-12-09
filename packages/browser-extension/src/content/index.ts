@@ -8,7 +8,7 @@
 import type { TabStatus, ToolsListResult } from '@dsh-web-agent/protocol'
 import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/index.js'
 import { MSG, type ReconnectResponse, type TabRegisterResponse, type ToolsCallResponse, type ToolsListResponse } from '../shared/messages.js'
-import { createFloatingBar } from './floating-bar.js'
+import { createFloatingBar } from '../ui/floating-bar.js'
 import { buildHandoffPrompt, buildToolsSystemPrompt } from './prompt-builder.js'
 import { ToolRunner, type ToolRunnerRpc } from './tool-runner.js'
 import { PERMISSION_LABELS, filterToolsByGroups } from './tool-policy.js'
