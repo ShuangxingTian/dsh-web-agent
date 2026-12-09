@@ -26,6 +26,23 @@ function makeVerboseTool(name) {
   }
 }
 
+const nativeRead = {
+  name: 'read',
+  description: 'Read a file from the workspace. Returns text content.',
+  parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+}
+
+const delegate = { name: 'dsh_delegate', description: 'Delegate a task to DSH.', parameters: { type: 'object', properties: { task: { type: 'string' } }, required: ['task'] } }
+const delegateStatus = { name: 'dsh_delegate_status', description: 'Poll an async dsh_delegate job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'] } }
+const delegateCancel = { name: 'dsh_delegate_cancel', description: 'Cancel a running async dsh_delegate job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'] } }
+const attach = { name: 'dsh_attach_file', description: 'Read a local image or document and attach it.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+const getSkill = { name: 'dsh_get_skill', description: 'Load a DSH skill by name.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } }
+
+function section1(prompt) {
+  const idx = prompt.indexOf('## 3)')
+  return idx === -1 ? prompt : prompt.slice(0, idx)
+}
+
 test('formatCompactToolSignature renders required/optional/enum/array markers', () => {
   const tool = {
     name: 'read',
@@ -76,30 +93,102 @@ test('description is truncated to at most 100 characters', () => {
   assert.ok(desc.length <= 100, `desc length ${desc.length} should be <= 100`)
 })
 
-test('buildHandoffPrompt produces structured cross-session handoff context', () => {
-  const prompt = buildHandoffPrompt()
-  assert.equal(typeof prompt, 'string')
-  assert.ok(prompt.length > 100, 'handoff prompt should be substantial')
-  // Required structured sections for a pasteable handoff.
-  for (const heading of [
-    '跨会话接力',
-    '会话目标',
-    '已完成的工作',
-    '关键文件与路径',
-    '未完成事项',
-    '关键约束',
-    '下一步',
-  ]) {
-    assert.ok(prompt.includes(heading), `missing section: ${heading}`)
+test('long words are truncated at a word boundary, never mid-word', () => {
+  const words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega '.repeat(3)
+  const tool = { name: 'longwords', description: words.trim(), parameters: { type: 'object', properties: {} } }
+  const sig = formatCompactToolSignature(tool)
+  const desc = sig.split(' — ')[1] ?? ''
+  assert.ok(desc.endsWith('…'), 'over-长 description should end with an ellipsis')
+  const body = desc.slice(0, -1).trimEnd()
+  const lastToken = body.split(' ').pop() ?? ''
+  assert.ok(words.split(' ').includes(lastToken), `truncation ended mid-word: ${JSON.stringify(lastToken)}`)
+})
+
+test('dots inside filenames like SKILL.md do not split the first sentence', () => {
+  const tool = {
+    name: 'dsh_get_skill',
+    description:
+      'Load a DSH skill by name: returns its SKILL.md body, path, resource base, and references. Use dsh_delegate to have DSH read or act on them.',
+    parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
   }
-  // It must be a handoff instruction, not a tool-call block.
-  assert.ok(!prompt.includes('"dsh_action"'), 'handoff prompt should not contain tool-call JSON')
-  assert.ok(prompt.trim().length > 0)
+  const sig = formatCompactToolSignature(tool)
+  const desc = sig.split(' — ')[1] ?? ''
+  assert.ok(desc.includes('SKILL.md body'), 'SKILL.md must stay intact')
+  assert.ok(!/^Load a DSH skill by name: returns its SKILL\.?$/.test(desc), 'must not stop at the SKILL dot')
+  assert.ok(desc.includes('references.'), 'first sentence should extend past the filename')
+})
+
+test('bridge-only tool list routes every local task through dsh_delegate and never claims direct native access', () => {
+  const prompt = buildToolsSystemPrompt([delegate, delegateStatus, delegateCancel, attach])
+  assert.ok(prompt.includes('当前仅注入桥内置工具'), 'bridge-only routing present')
+  assert.ok(prompt.includes('统一通过 dsh_delegate 委派给 DSH 执行'), 'delegation routing present')
+  assert.ok(prompt.includes('不要直接调用 read / write / edit / terminal_*'), 'explicit no-direct-access claim')
+  assert.ok(!prompt.includes('单步操作可直接调用下方列出的原生工具'), 'must not claim direct native call access')
+})
+
+test('native tool list advertises direct single-step calls plus dsh_delegate for complex work', () => {
+  const prompt = buildToolsSystemPrompt([nativeRead, delegate])
+  assert.ok(prompt.includes('单步操作可直接调用下方列出的原生工具'), 'native direct-call routing present')
+  assert.ok(prompt.includes('多步 / 复杂 / 长耗时任务用 dsh_delegate'), 'delegate routing present')
+  assert.ok(prompt.includes('若某工具分组被禁用或调用被权限拦截，也可改走 dsh_delegate'), 'fallback routing present')
+  assert.ok(!prompt.includes('当前仅注入桥内置工具'), 'must not use the bridge-only wording')
+})
+
+test('native tools without dsh_delegate only advertise direct calls (no delegation routing)', () => {
+  const prompt = buildToolsSystemPrompt([nativeRead])
+  assert.ok(prompt.includes('单步操作可直接调用下方列出的原生工具'))
+  assert.ok(!prompt.includes('多步 / 复杂 / 长耗时任务用 dsh_delegate'))
+  assert.ok(!prompt.includes('ISOLATED_UNAVAILABLE'))
+  assert.ok(!prompt.includes('SESSION_BUSY'))
+})
+
+test('dsh_delegate capability notes describe isolated/session modes, SESSION_BUSY, context brief and async status', () => {
+  const prompt = buildToolsSystemPrompt([delegate, delegateStatus, delegateCancel, attach])
+  assert.ok(prompt.includes('### 工具能力说明'))
+  assert.ok(prompt.includes('mode: "isolated"'), 'isolated mode guidance')
+  assert.ok(prompt.includes('ISOLATED_UNAVAILABLE'), 'ISOLATED_UNAVAILABLE fallback note')
+  assert.ok(prompt.includes('mode: "session"'), 'session mode guidance')
+  assert.ok(prompt.includes('SESSION_BUSY:'), 'SESSION_BUSY note')
+  assert.ok(prompt.includes('零污染'), 'zero-pollution wording')
+  assert.ok(prompt.includes('context：传 2–5 行增量简报'), 'context delta brief wording')
+  assert.ok(prompt.includes('async: true'), 'async note')
+  assert.ok(prompt.includes('dsh_delegate_status(job_id, wait_ms≤60000)'), 'status polling note')
+  assert.ok(prompt.includes('running / completed / failed / cancelled'), 'status value list')
+  assert.ok(prompt.includes('elapsedMs'), 'elapsedMs mention')
+})
+
+test('dsh_delegate_cancel note describes real session abort / isolated dispose semantics', () => {
+  const prompt = buildToolsSystemPrompt([delegate, delegateStatus, delegateCancel])
+  assert.ok(prompt.includes('dsh_delegate_cancel(job_id)：仅取消 async: true 任务'))
+  assert.ok(prompt.includes('session 模式会真正中止底层 DSH 当前轮并等待空闲'))
+  assert.ok(prompt.includes('isolated 会中止并销毁子代理'))
+  assert.ok(prompt.includes('CANCEL_FAILED / CANCEL_TIMEOUT'))
+  assert.ok(prompt.includes('同步调用无 jobId，需通过悬浮栏中断'))
+})
+
+test('dsh_attach_file note is only rendered when the tool is present', () => {
+  const withAttach = buildToolsSystemPrompt([delegate, attach])
+  assert.ok(withAttach.includes('dsh_attach_file(path，可选 caption)：附加 ≤10MB'))
+  const withoutAttach = buildToolsSystemPrompt([delegate, delegateStatus])
+  assert.ok(!withoutAttach.includes('dsh_attach_file'), 'attach note must be absent when tool is not injected')
+  assert.ok(!withoutAttach.includes('≤10MB'), 'attach wording must be absent when tool is not injected')
+})
+
+test('no async/status/cancel capability text leaks into section 1 (no duplicate paragraphs)', () => {
+  const prompt = buildToolsSystemPrompt([nativeRead, delegate, delegateStatus, delegateCancel, attach])
+  const s1 = section1(prompt)
+  assert.ok(!s1.includes('async: true'), 'section 1 must not repeat async detail')
+  assert.ok(!s1.includes('dsh_delegate_status'), 'section 1 must not repeat status tool detail')
+  assert.ok(!s1.includes('dsh_delegate_cancel'), 'section 1 must not repeat cancel tool detail')
+  assert.ok(!s1.includes('SESSION_BUSY'), 'section 1 must not repeat SESSION_BUSY')
+  assert.equal(prompt.split('SESSION_BUSY').length - 1, 1, 'SESSION_BUSY should appear exactly once')
+  assert.equal(prompt.split('CANCEL_FAILED').length - 1, 1, 'CANCEL_FAILED should appear exactly once')
+  assert.equal(prompt.split('wait_ms≤60000').length - 1, 1, 'status polling wording should appear exactly once')
 })
 
 test('buildToolsSystemPrompt renders sections from a full ToolsListResult (no PTC / presentationMode noise)', () => {
   const result = {
-    tools: [{ name: 'dsh_delegate', description: 'Delegate a task to DSH', parameters: { type: 'object', properties: { task: { type: 'string' } } } }],
+    tools: [delegate, nativeRead],
     runtimeContext: { cwd: 'D:/proj', sandboxMode: 'workspace-write', approvalPolicy: 'ask', presentationMode: 'ptc' },
     ptcTools: [
       { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
@@ -117,17 +206,12 @@ test('buildToolsSystemPrompt renders sections from a full ToolsListResult (no PT
   assert.ok(!prompt.includes('presentationMode'), 'presentationMode must not be rendered')
   assert.ok(prompt.includes('## 3) 可直接调用的工具'))
   assert.ok(prompt.includes('- dsh_delegate('))
+  assert.ok(prompt.includes('- read('))
   assert.ok(!prompt.includes('PTC 模式'), 'no PTC section')
   assert.ok(!prompt.includes('ptcTools'), 'ptcTools list must not be rendered')
-  assert.ok(!prompt.includes('- run_code('), 'run_code must not be a callable tool')
-  assert.ok(!prompt.includes('- read('), 'ptcTools entries must not leak into the tools list')
-  assert.ok(prompt.includes('本地任务统一通过'), 'delegation note present')
-  assert.ok(prompt.includes('委派给 DSH 执行'), 'delegation note present')
-  assert.ok(prompt.includes('async: true'))
-  assert.ok(prompt.includes('dsh_delegate_status'))
+  assert.ok(!prompt.includes('- grep('), 'ptcTools entries must not leak into the tools list')
   assert.ok(prompt.includes('## 4) DSH Skills 目录'))
   assert.ok(prompt.includes('rtl-code'))
-  assert.ok(prompt.includes('dsh_get_skill'))
 })
 
 test('buildToolsSystemPrompt accepts a bare tool array and emits no PTC section', () => {
@@ -138,27 +222,26 @@ test('buildToolsSystemPrompt accepts a bare tool array and emits no PTC section'
   assert.ok(!fromArray.includes('PTC 模式'), 'no PTC section')
   assert.ok(!fromArray.includes('ptcTools'), 'no ptcTools list')
   assert.ok(!fromArray.includes('## 2) DSH 运行时上下文'), 'no runtime section without runtimeContext')
+  assert.ok(!fromArray.includes('dsh_attach_file'), 'no attach note when tool absent')
 })
 
 test('buildToolsSystemPrompt ignores legacy ptcTools and never emits a PTC section or run_code example', () => {
   const result = {
-    tools: [{ name: 'dsh_delegate', description: 'Delegate', parameters: { type: 'object', properties: {} } }],
+    tools: [delegate],
     ptcTools: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }],
   }
   const prompt = buildToolsSystemPrompt(result)
-  assert.ok(!prompt.includes('PTC 模式'), 'no PTC section')
+  assert.ok(!/##[^\n]*PTC/.test(prompt), 'no PTC section heading')
   assert.ok(!prompt.includes('ptcTools'), 'ptcTools must be ignored')
   assert.ok(!prompt.includes('"name":"run_code"'), 'no run_code call example')
   assert.ok(!prompt.includes('- run_code('), 'run_code must not be a callable tool')
   assert.ok(!prompt.includes('- read('), 'ptcTools must not leak into tools list')
   assert.ok(prompt.includes('dsh_delegate'))
-  assert.ok(prompt.includes('async: true'))
-  assert.ok(prompt.includes('dsh_delegate_status'))
 })
 
 test('buildToolsSystemPrompt renders a project instructions section when present', () => {
   const result = {
-    tools: [{ name: 'read', description: 'Read a file', parameters: { type: 'object', properties: {} } }],
+    tools: [nativeRead],
     projectInstructions: {
       sources: ['D:/proj/AGENTS.md'],
       content: 'PROJECT RULES BODY',
@@ -172,21 +255,9 @@ test('buildToolsSystemPrompt renders a project instructions section when present
   assert.ok(prompt.includes('已截断'))
 })
 
-test('buildToolsSystemPrompt hints async delegation for long tasks', () => {
-  const prompt = buildToolsSystemPrompt([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
-  assert.ok(prompt.includes('async: true'))
-  assert.ok(prompt.includes('dsh_delegate_status'))
-})
-
-test('buildToolsSystemPrompt mentions dsh_attach_file and the delegate context brief', () => {
-  const prompt = buildToolsSystemPrompt([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
-  assert.ok(prompt.includes('dsh_attach_file'))
-  assert.ok(prompt.includes('增量简报'))
-})
-
 test('buildToolsSystemPrompt never renders presentationMode in the runtime context', () => {
   const result = {
-    tools: [{ name: 'dsh_delegate', description: 'Delegate', parameters: { type: 'object', properties: {} } }],
+    tools: [delegate],
     runtimeContext: { cwd: '/w', sandboxMode: 'danger-full-access', approvalPolicy: 'never', presentationMode: 'both' },
   }
   const prompt = buildToolsSystemPrompt(result)
@@ -197,13 +268,29 @@ test('buildToolsSystemPrompt never renders presentationMode in the runtime conte
   assert.ok(!prompt.includes('工具呈现模式'), 'presentationMode label must never appear')
 })
 
-test('buildToolsSystemPrompt explains dsh_delegate session vs isolated modes', () => {
-  const prompt = buildToolsSystemPrompt([{ name: 'read', description: 'Read a file.', parameters: { type: 'object', properties: {} } }])
-  assert.ok(prompt.includes('dsh_delegate'))
-  assert.ok(prompt.includes('mode: "isolated"'), 'isolated mode guidance present')
-  assert.ok(prompt.includes('mode: "session"'), 'session mode guidance present')
-  assert.ok(prompt.includes('零污染'), 'isolated zero-pollution wording present')
-  assert.ok(prompt.includes('新决策增量'), 'session delta-brief wording present')
-  assert.ok(prompt.includes('async: true'))
-  assert.ok(prompt.includes('dsh_delegate_status'))
+test('skills catalog only advertises dsh_get_skill when that tool is present', () => {
+  const base = { tools: [nativeRead], skills: [{ name: 'rtl-code', description: 'RTL coding.' }] }
+  const withGetSkill = buildToolsSystemPrompt({ ...base, tools: [nativeRead, getSkill] })
+  assert.ok(withGetSkill.includes('dsh_get_skill'), 'mentions dsh_get_skill when present')
+  const withoutGetSkill = buildToolsSystemPrompt(base)
+  assert.ok(!withoutGetSkill.includes('dsh_get_skill'), 'must not mention dsh_get_skill when absent')
+})
+
+test('buildHandoffPrompt produces structured cross-session handoff context', () => {
+  const prompt = buildHandoffPrompt()
+  assert.equal(typeof prompt, 'string')
+  assert.ok(prompt.length > 100, 'handoff prompt should be substantial')
+  for (const heading of [
+    '跨会话接力',
+    '会话目标',
+    '已完成的工作',
+    '关键文件与路径',
+    '未完成事项',
+    '关键约束',
+    '下一步',
+  ]) {
+    assert.ok(prompt.includes(heading), `missing section: ${heading}`)
+  }
+  assert.ok(!prompt.includes('"dsh_action"'), 'handoff prompt should not contain tool-call JSON')
+  assert.ok(prompt.trim().length > 0)
 })

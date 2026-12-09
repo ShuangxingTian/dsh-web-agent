@@ -53,6 +53,7 @@ export const TOP_LEVEL_READONLY_TOOLS: readonly string[] = [
   'dsh_get_skill',
   'dsh_attach_file',
   'dsh_delegate_status',
+  'load_workspace_dependencies',
   'session_*',
   'terminal_list',
   'terminal_read',

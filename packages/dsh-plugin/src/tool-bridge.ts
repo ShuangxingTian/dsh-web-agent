@@ -374,7 +374,7 @@ const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
 const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
   name: 'dsh_delegate_status',
   description:
-    'Check an async dsh_delegate job. Optionally wait up to wait_ms (max 60000) for it to finish; returns status, elapsed time, and the full result once completed.',
+    'Poll an async dsh_delegate job by job_id; optional wait_ms (max 60000) blocks until it finishes. Returns status, elapsedMs, and the full result once completed.',
   parameters: {
     type: 'object',
     properties: {
@@ -387,7 +387,8 @@ const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
 
 const DSH_DELEGATE_CANCEL_SCHEMA: ExposedToolSchema = {
   name: 'dsh_delegate_cancel',
-  description: 'Cancel a running async dsh_delegate job by its jobId.',
+  description:
+    'Cancel a running async dsh_delegate job by job_id; aborts or disposes the underlying run.',
   parameters: {
     type: 'object',
     properties: {
@@ -400,7 +401,7 @@ const DSH_DELEGATE_CANCEL_SCHEMA: ExposedToolSchema = {
 const DSH_GET_SKILL_SCHEMA: ExposedToolSchema = {
   name: DSH_GET_SKILL_TOOL_NAME,
   description:
-    'Load a DSH skill by name: returns its SKILL.md body, absolute path, resource base, and (for directory skills) a shallow list of references/examples. Use dsh_delegate to have DSH read/act on them.',
+    'Load a DSH skill by name: returns its SKILL.md body, path, resource base, and references. Use dsh_delegate to have DSH read or act on them.',
   parameters: {
     type: 'object',
     properties: {
@@ -416,7 +417,7 @@ const DSH_GET_SKILL_SCHEMA: ExposedToolSchema = {
 const DSH_ATTACH_FILE_SCHEMA: ExposedToolSchema = {
   name: DSH_ATTACH_FILE_TOOL_NAME,
   description:
-    'Read a local file (image or document, <=10MB) and attach it to the current web AI conversation so the model can see it. Returns only metadata; the bytes travel out-of-band.',
+    'Read a local image or document (<=10MB) and attach it to the current web AI conversation. Returns only metadata; the bytes travel out-of-band.',
   parameters: {
     type: 'object',
     properties: {

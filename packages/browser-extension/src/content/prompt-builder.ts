@@ -7,7 +7,7 @@
  *
  * where `*` marks a required argument, `?` an optional one, arrays render as
  * `type[]`, enums as `'a'|'b'`, and the description is the first sentence
- * truncated to 100 characters.
+ * truncated at a word boundary to 100 characters.
  */
 
 import type {
@@ -50,17 +50,46 @@ function primitiveType(type: string, schema: Record<string, unknown>): string {
   return type
 }
 
-/** First sentence of a description, whitespace-collapsed and capped at 100 chars. */
+/** Cut a too-long string at a word boundary so it never ends mid-word. */
+function truncateAtWord(text: string, max: number): string {
+  if (text.length <= max) return text
+  const budget = Math.max(1, max - 1)
+  const slice = text.slice(0, budget)
+  const lastSpace = slice.lastIndexOf(' ')
+  const cut = lastSpace > max * 0.5 ? slice.slice(0, lastSpace) : slice
+  return cut.trimEnd() + '…'
+}
+
+/**
+ * First sentence of a description, whitespace-collapsed. ASCII terminators
+ * (. ! ?) only end a sentence at a whitespace/EOL boundary, so dots inside
+ * filenames such as "SKILL.md" do not split the sentence. Long sentences are
+ * truncated at a word boundary instead of mid-word.
+ */
 function firstSentence(text: string): string {
   if (!text) return ''
   const normalized = text.replace(/\s+/g, ' ').trim()
   if (!normalized) return ''
-  const match = normalized.match(/^[\s\S]*?[。！？.!?]/)
-  let sentence = (match ? match[0] : normalized).trim()
-  if (!sentence) sentence = normalized
-  if (sentence.length > MAX_DESC_CHARS) {
-    sentence = `${sentence.slice(0, MAX_DESC_CHARS - 1)}…`
+
+  let end = normalized.length
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i]
+    if (ch === '。' || ch === '！' || ch === '？') {
+      end = i + 1
+      break
+    }
+    if (ch === '.' || ch === '!' || ch === '?') {
+      const next = normalized[i + 1]
+      if (next === undefined || /\s/.test(next)) {
+        end = i + 1
+        break
+      }
+    }
   }
+
+  let sentence = normalized.slice(0, end).trim()
+  if (!sentence) sentence = normalized
+  if (sentence.length > MAX_DESC_CHARS) sentence = truncateAtWord(sentence, MAX_DESC_CHARS)
   return sentence
 }
 
@@ -113,9 +142,10 @@ function skillLines(skills: readonly SkillCatalogEntry[] | undefined): string[] 
  * Build the full model-facing system prompt from a complete ToolsListResult
  * (or, for backward compatibility, a bare ExposedToolSchema array).
  *
- * Sections: (1) bridge call protocol, (2) DSH runtime context,
- * (3) directly callable tools (+ one-line delegation note),
- * (4) DSH skills catalog.
+ * Sections: (1) bridge call protocol with routing rules derived from the
+ * actual (group-filtered) tool list, (2) DSH runtime context,
+ * (3) directly callable tools + capability notes for present bridge tools,
+ * (4) DSH skills catalog. presentationMode is never rendered.
  */
 export function buildToolsSystemPrompt(
   input: ToolsListResult | readonly ExposedToolSchema[],
@@ -124,6 +154,16 @@ export function buildToolsSystemPrompt(
     ? { tools: input }
     : (input as ToolsListResult)
   const tools = result.tools ?? []
+
+  const hasTool = (name: string): boolean => tools.some((tool) => tool.name === name)
+  // "Native" = any directly exposed DSH tool that is not a bridge builtin.
+  const hasNative = tools.some((tool) => !tool.name.startsWith('dsh_'))
+  const hasDelegate = hasTool('dsh_delegate')
+  const hasDelegateStatus = hasTool('dsh_delegate_status')
+  const hasDelegateCancel = hasTool('dsh_delegate_cancel')
+  const hasAttach = hasTool('dsh_attach_file')
+  const hasGetSkill = hasTool('dsh_get_skill')
+
   const lines: string[] = []
 
   lines.push('# DSH Web Agent')
@@ -132,10 +172,19 @@ export function buildToolsSystemPrompt(
   lines.push('每次调用本地工具，只输出一个 ```json 块（同轮不要夹带问句或说明）：')
   lines.push('{"dsh_action":"call","name":"tool_name","purpose":"简短原因","arguments":{}}')
   lines.push('- 一轮可包含多个调用块；不要臆造未列出的工具。')
-  lines.push('- 文件操作用 read / write / edit / glob / grep；命令用 terminal_*；多步子任务用 dsh_delegate。')
-  lines.push('- 长耗时任务（编译/仿真/综合等）：调用 dsh_delegate 时传 async: true 可立即拿到 jobId，再用 dsh_delegate_status 轮询（可选 wait_ms，最长 60000），必要时 dsh_delegate_cancel 取消。')
-  lines.push('- 每次调用 dsh_delegate 时，用 context 传 2–5 行「增量简报」：把两次委派之间网页端产生的新拍板决策、用户截图观察、或改动的文件浓缩进去，避免信息断层与上下文冗余堆积。')
-  lines.push('- 可用 dsh_attach_file（path，可选 caption）把本地图片/波形图/截图直接附到当前网页对话中查看。')
+  if (hasNative && hasDelegate) {
+    lines.push('- 单步操作可直接调用下方列出的原生工具（如 read / write / edit / glob / grep、terminal_* 等）。')
+    lines.push('- 多步 / 复杂 / 长耗时任务用 dsh_delegate 委派给 DSH 主模型；若某工具分组被禁用或调用被权限拦截，也可改走 dsh_delegate。')
+  } else if (hasNative) {
+    lines.push('- 单步操作可直接调用下方列出的原生工具（如 read / write / edit / glob / grep、terminal_* 等）。')
+  } else if (hasDelegate) {
+    lines.push('- 当前仅注入桥内置工具（PTC 模式或原生工具分组关闭）：本地文件 / 终端 / LSP / MCP 等任务统一通过 dsh_delegate 委派给 DSH 执行，不要直接调用 read / write / edit / terminal_*。')
+  } else {
+    lines.push('- 当前仅注入桥内置工具，没有可直接执行文件 / 终端任务的工具。')
+  }
+  if (hasAttach) {
+    lines.push('- 要让网页端查看本地图片/截图，用 dsh_attach_file 直接附加到当前对话。')
+  }
   lines.push('')
 
   const runtimeLines = runtimeContextLines(result.runtimeContext)
@@ -165,22 +214,44 @@ export function buildToolsSystemPrompt(
     lines.push('（无）')
   }
 
-  lines.push('')
-  lines.push('说明：文件读写/搜索、终端、LSP、MCP 等本地任务统一通过 dsh_delegate 委派给 DSH 执行：')
-  lines.push('- 只读调研 / 排查 / 单测构建等自包含任务：优先 mode: "isolated"（派生干净的一次性子会话，零污染主会话）；context 写清自包含背景。')
-  lines.push('- 同一模块连续迭代：用 mode: "session"（默认），并在 context 写上一条 dsh_delegate result 之后的新决策增量（2-5 行）。')
-  lines.push('- 长耗时任务（编译/仿真/综合等）传 async: true，并用 dsh_delegate_status 轮询（可选 wait_ms，最长 60000）；必要时 dsh_delegate_cancel 取消。')
+  const capabilityNotes: string[] = []
+  if (hasDelegate) {
+    capabilityNotes.push('- dsh_delegate：委派任务给 DSH 主模型执行。')
+    capabilityNotes.push('  · mode: "isolated"：派生一次性干净子代理（零污染主会话、支持多路并发 async: true）；若返回 ISOLATED_UNAVAILABLE 则改用 mode: "session"。')
+    capabilityNotes.push('  · mode: "session"（默认）：共享绑定会话上下文、串行执行；会话正忙会立即返回 SESSION_BUSY:（请等待、先取消，或改用 mode: "isolated"）。')
+    capabilityNotes.push('  · context：传 2–5 行增量简报（两次委派之间新增的决策、观察或文件改动），避免信息断层。')
+    if (hasDelegateStatus) {
+      capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤60000) 轮询，返回 running / completed / failed / cancelled 及 elapsedMs。')
+    }
+  }
+  if (hasDelegateCancel) {
+    capabilityNotes.push('- dsh_delegate_cancel(job_id)：仅取消 async: true 任务；session 模式会真正中止底层 DSH 当前轮并等待空闲，isolated 会中止并销毁子代理（失败返回 CANCEL_FAILED / CANCEL_TIMEOUT）；同步调用无 jobId，需通过悬浮栏中断。')
+  }
+  if (hasAttach) {
+    capabilityNotes.push('- dsh_attach_file(path，可选 caption)：附加 ≤10MB 的本地图片/文档到当前网页对话。')
+  }
+  if (capabilityNotes.length > 0) {
+    lines.push('')
+    lines.push('### 工具能力说明')
+    lines.push(...capabilityNotes)
+  }
 
   const skills = skillLines(result.skills)
   if (skills.length > 0) {
     lines.push('')
     lines.push('## 4) DSH Skills 目录')
     lines.push(...skills)
-    lines.push('')
-    lines.push(
-      '需要某个 skill 的完整说明时，调用 `dsh_get_skill`（参数 {name}）读取其 SKILL.md、path 与 references/示例清单；'
-        + '也可用 `dsh_delegate` 委派 DSH 主模型按该 skill 读取具体文件并执行。',
-    )
+    const skillHints: string[] = []
+    if (hasGetSkill) {
+      skillHints.push('调用 `dsh_get_skill`（参数 {name}）读取其 SKILL.md、path 与 references/示例清单')
+    }
+    if (hasDelegate) {
+      skillHints.push('也可用 `dsh_delegate` 委派 DSH 主模型按该 skill 读取具体文件并执行')
+    }
+    if (skillHints.length > 0) {
+      lines.push('')
+      lines.push('需要某个 skill 的完整说明时：' + skillHints.join('；') + '。')
+    }
   }
 
   return lines.join('\n')
