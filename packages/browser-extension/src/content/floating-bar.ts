@@ -42,6 +42,7 @@ export interface FloatingBarCallbacks {
   onRefreshSessions: () => void
   onDrawerOpened?: () => void
   onInjectTools: () => void
+  onFlushPendingReplies: () => void
   onHandoff: () => void
   onReconnect: () => void
   onInterrupt: () => void
@@ -62,6 +63,8 @@ export interface FloatingBarHandle {
   getPermissionMode(): PermissionMode
   /** Current enabled tool-group switches. */
   getEnabledGroups(): Record<ToolGroup, boolean>
+  /** Show/hide the dynamic 待回填 button and set its count. */
+  setPendingReplyCount(count: number): void
   /** Current UI theme. */
   getTheme(): FloatingBarTheme
   /** Update the bound-session label, selector options, and current selection. */
@@ -227,6 +230,7 @@ export function createFloatingBar(
       .groups-title { font-size: 10px; color: var(--muted); flex: 0 0 auto; white-space: nowrap; }
       .group-pill { font-size: 10px; padding: 2px 7px; opacity: 0.5; white-space: nowrap; flex: 0 0 auto; }
       .group-pill.on { opacity: 1; background: #1d6f42; border-color: #2ea043; color: #fff; }
+      .pending-replies { background: rgba(210,153,34,0.20); border-color: #d29922; color: var(--fg); font-weight: 600; }
       button.danger { background: #da3633; border-color: #f85149; color: #fff; font-weight: 600; }
       button.danger:hover { background: #b62324; }
       .icon-btn { padding: 4px 7px; }
@@ -286,6 +290,7 @@ export function createFloatingBar(
       <div class="pill" id="pill">
         <button class="conn-dot" id="conn-dot" title="未连接 DSH · 点击重连"></button>
         <button id="inject">注入工具</button>
+        <button id="pending-replies" class="pending-replies hidden" title="已暂存工具结果以免打断输入；发送或清空输入框后点击回填">待回填</button>
         <button id="toggle-auto" class="perm-ask" title="权限模式：请求权限（点击切换）">请求权限</button>
         <button id="handoff" title="生成本会话的接力上下文，供新会话继续">跨会话接力</button>
         <button id="interrupt" class="danger hidden" title="中止当前正在执行的工具调用">中断</button>
@@ -330,6 +335,7 @@ export function createFloatingBar(
   const connDot = q<HTMLButtonElement>('conn-dot')
   const autoBtn = q<HTMLButtonElement>('toggle-auto')
   const injectBtn = q<HTMLButtonElement>('inject')
+  const pendingRepliesBtn = q<HTMLButtonElement>('pending-replies')
   const handoffBtn = q<HTMLButtonElement>('handoff')
   const interruptBtn = q<HTMLButtonElement>('interrupt')
   const themeBtn = q<HTMLButtonElement>('theme')
@@ -690,6 +696,7 @@ export function createFloatingBar(
   })
 
   injectBtn.addEventListener('click', () => callbacks.onInjectTools())
+  pendingRepliesBtn.addEventListener('click', () => callbacks.onFlushPendingReplies())
   handoffBtn.addEventListener('click', () => callbacks.onHandoff())
   interruptBtn.addEventListener('click', () => callbacks.onInterrupt())
 
@@ -736,6 +743,16 @@ export function createFloatingBar(
   // ---------------------------------------------------------------------
   const setExecuting = (executing: boolean): void => {
     interruptBtn.classList.toggle('hidden', !executing)
+  }
+
+  const setPendingReplyCount = (count: number): void => {
+    if (count > 0) {
+      pendingRepliesBtn.textContent = count === 1 ? '待回填' : '待回填 (' + count + ')'
+      pendingRepliesBtn.classList.remove('hidden')
+    } else {
+      pendingRepliesBtn.textContent = '待回填'
+      pendingRepliesBtn.classList.add('hidden')
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -880,6 +897,7 @@ export function createFloatingBar(
     appendLog,
     setConnected,
     setExecuting,
+    setPendingReplyCount,
     getPermissionMode: () => permissionMode,
     getEnabledGroups: () => ({ ...groups }),
     getTheme: () => theme,

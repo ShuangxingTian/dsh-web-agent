@@ -25,6 +25,8 @@ export interface SiteAdapter {
   isLoggedIn(): boolean
   isGenerating(): boolean
   fillPrompt(text: string): Promise<void>
+  /** Current text in the site prompt input (zero-width chars stripped, trimmed). */
+  getInputText?(): string
   attachFiles?(files: File[]): Promise<boolean>
   submit(): Promise<void>
   stop(): Promise<void>
@@ -125,6 +127,23 @@ export async function attachFilesToSite(
     // ignore
   }
   return delivered
+}
+
+/** Remove zero-width characters and trim (pure; used by getInputText). */
+export function stripZeroWidth(text: string): string {
+  const raw = typeof text === 'string' ? text : ''
+  return raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+}
+
+/** Read the current prompt text from a textarea/input or contenteditable. */
+export function readInputText(el: HTMLElement): string {
+  let raw = ''
+  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+    raw = el.value
+  } else {
+    raw = el.innerText ?? el.textContent ?? ''
+  }
+  return stripZeroWidth(raw)
 }
 
 function hashString(value: string): string {

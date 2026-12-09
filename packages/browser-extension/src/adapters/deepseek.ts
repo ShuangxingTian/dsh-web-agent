@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { attachFilesToSite, isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, readInputText, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   'textarea#chat-input',
@@ -65,6 +65,11 @@ export const deepseekAdapter: SiteAdapter = {
     } else {
       await setPromptText(el, text)
     }
+  },
+
+  getInputText(): string {
+    const match = queryFirst<HTMLTextAreaElement | HTMLElement>(PROMPT_SELECTORS)
+    return match ? readInputText(match.element) : ''
   },
 
   async attachFiles(files: File[]): Promise<boolean> {

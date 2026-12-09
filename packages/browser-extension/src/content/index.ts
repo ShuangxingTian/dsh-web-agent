@@ -21,12 +21,20 @@ import {
   groupBlockReason,
   shouldAutoApprove,
 } from './tool-policy.js'
+import { mergeReplyTexts, shouldDeferReply, splitFlushable } from './pending-replies.js'
 
 function base64ToFile(attachment: ToolAttachment): File {
   const binary = atob(attachment.base64)
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
   return new File([bytes], attachment.name, { type: attachment.mimeType })
+}
+
+/** One deferred tool-result reply parked while the user is still typing. */
+interface PendingReply {
+  readonly formattedText: string
+  readonly attachments: readonly ToolAttachment[]
+  readonly originPathname: string
 }
 
 const STABLE_WINDOW_MS = 800
@@ -96,6 +104,7 @@ function bootstrapContentScript(): void {
   let lastObservedKey = ''
   let lastObservedAt = 0
   const processedKeys = new Set<string>()
+  const pendingReplies: PendingReply[] = []
   let preexistingMessageId = ''
   // Per-tab explicit DSH session binding ('' = auto-follow the active session).
   let targetSessionId = ''
@@ -147,6 +156,56 @@ function bootstrapContentScript(): void {
       .catch(() => undefined)
   }
 
+  async function deliverReply(
+    formattedText: string,
+    attachments: readonly ToolAttachment[],
+    sourcePathname: string,
+  ): Promise<boolean> {
+    if (window.location.pathname !== sourcePathname) {
+      ui.appendLog('⚠ 检测到已切换对话，已中止结果回填', 'warn')
+      ui.setStatus('已切换对话，回填中止', 'warn', false)
+      return false
+    }
+    if (attachments.length > 0) {
+      if (adapter.attachFiles) {
+        try {
+          const files = attachments.map(base64ToFile)
+          const attached = await adapter.attachFiles(files)
+          if (attached) ui.appendLog('📎 已附加 ' + attachments.map((a) => a.name).join('、'), 'idle')
+          else ui.appendLog('📎 附件附加失败（未找到上传入口）', 'warn')
+          await sleep(600)
+        } catch (err) {
+          ui.appendLog('📎 附件附加失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
+        }
+      } else {
+        ui.appendLog('📎 当前站点不支持附件上传', 'warn')
+      }
+    }
+    await adapter.fillPrompt(formattedText)
+    await sleep(500)
+    await adapter.submit()
+    ui.setStatus('已回填工具结果', 'idle', false)
+    return true
+  }
+
+  async function flushPendingReplies(): Promise<void> {
+    if (pendingReplies.length === 0) return
+    if (shouldDeferReply(adapter.getInputText?.() ?? '')) {
+      ui.appendLog('请先发送或清空输入框中的内容后再点待回填', 'warn')
+      ui.setStatus('输入框仍有内容，暂不能回填', 'warn', false)
+      return
+    }
+    const currentPath = window.location.pathname
+    const { eligible, dropped } = splitFlushable(pendingReplies, currentPath)
+    pendingReplies.length = 0
+    ui.setPendingReplyCount(0)
+    if (dropped > 0) ui.appendLog('⚠ 已切换对话，丢弃 ' + dropped + ' 条暂存回填', 'warn')
+    if (eligible.length === 0) return
+    const mergedText = mergeReplyTexts(eligible.map((r) => r.formattedText))
+    const mergedAttachments = eligible.reduce<ToolAttachment[]>((acc, r) => acc.concat(r.attachments), [])
+    await deliverReply(mergedText, mergedAttachments, currentPath)
+  }
+
   async function executeDirectionACalls(calls: readonly ParsedWebToolCall[]): Promise<void> {
     if (runningDirectionA || calls.length === 0) return
     runningDirectionA = true
@@ -156,6 +215,7 @@ function bootstrapContentScript(): void {
 
     try {
       const results: ToolCallResult[] = []
+      const collectedAttachments: ToolAttachment[] = []
       const groups = ui.getEnabledGroups()
       let aborted = false
       for (let i = 0; i < calls.length; i++) {
@@ -202,26 +262,11 @@ function bootstrapContentScript(): void {
           })
         }
 
-        const attachments = res.ok && res.result ? res.result.attachments : undefined
-        if (attachments && attachments.length > 0 && window.location.pathname !== originPathname) {
-          ui.appendLog('⚠ 页面已切换对话，跳过附件回填', 'warn')
-        } else if (attachments && attachments.length > 0) {
-          if (adapter.attachFiles) {
-            try {
-              const files = attachments.map(base64ToFile)
-              const attached = await adapter.attachFiles(files)
-              if (attached) {
-                ui.appendLog('📎 已附加 ' + attachments.map((a) => a.name).join('、'), 'idle')
-              } else {
-                ui.appendLog('📎 附件附加失败（未找到上传入口）', 'warn')
-              }
-              await sleep(600)
-            } catch (err) {
-              ui.appendLog('📎 附件附加失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
-            }
-          } else {
-            ui.appendLog('📎 当前站点不支持附件上传', 'warn')
-          }
+        // Attachments are delivered together with the reply (deferred when the
+        // user is still typing), never attached mid-loop.
+        const callAttachments = res.ok && res.result ? res.result.attachments : undefined
+        if (callAttachments && callAttachments.length > 0) {
+          for (const attachment of callAttachments) collectedAttachments.push(attachment)
         }
 
         if (abortRequested) {
@@ -251,11 +296,17 @@ function bootstrapContentScript(): void {
       }
 
       const reply = formatToolResultsForWeb(results)
-      await adapter.fillPrompt(reply)
-      await sleep(500)
-      await adapter.submit()
-      // Only refresh top status; the per-call results already logged above.
-      ui.setStatus('已回填工具结果', 'idle', false)
+      // Defer when the user is still typing: never touch the input or send.
+      const inputText = adapter.getInputText?.() ?? ''
+      if (shouldDeferReply(inputText)) {
+        pendingReplies.push({ formattedText: reply, attachments: collectedAttachments, originPathname })
+        ui.setPendingReplyCount(pendingReplies.length)
+        ui.appendLog('输入框非空，已暂存工具回填（点「待回填」发送）', 'warn')
+        ui.setStatus('已暂存工具回填（待回填）', 'warn', false)
+        return
+      }
+
+      await deliverReply(reply, collectedAttachments, originPathname)
     } catch (err) {
       ui.setStatus(err instanceof Error ? err.message : '工具执行出错', 'error')
     } finally {
@@ -289,6 +340,9 @@ function bootstrapContentScript(): void {
     },
     onInjectTools() {
       void fetchToolsList(true)
+    },
+    onFlushPendingReplies() {
+      void flushPendingReplies()
     },
     onHandoff() {
       void adapter

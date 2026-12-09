@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { attachFilesToSite, isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, readInputText, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   'div.ql-editor[contenteditable="true"]',
@@ -59,6 +59,11 @@ export const geminiAdapter: SiteAdapter = {
       throw new Error('SELECTOR_BROKEN: Gemini prompt input not found')
     }
     await setPromptText(match.element, text)
+  },
+
+  getInputText(): string {
+    const match = queryFirst<HTMLElement>(PROMPT_SELECTORS)
+    return match ? readInputText(match.element) : ''
   },
 
   async attachFiles(files: File[]): Promise<boolean> {

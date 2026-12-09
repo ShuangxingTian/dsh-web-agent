@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { attachFilesToSite, isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, readInputText, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   '#prompt-textarea',
@@ -54,6 +54,11 @@ export const chatgptAdapter: SiteAdapter = {
     const match = queryFirst<HTMLElement>(PROMPT_SELECTORS)
     if (!match) throw new Error('SELECTOR_BROKEN: ChatGPT prompt input not found')
     await setPromptText(match.element, text)
+  },
+
+  getInputText(): string {
+    const match = queryFirst<HTMLElement>(PROMPT_SELECTORS)
+    return match ? readInputText(match.element) : ''
   },
 
   async attachFiles(files: File[]): Promise<boolean> {
