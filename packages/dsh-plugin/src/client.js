@@ -572,7 +572,7 @@ window.__ModuleLoader__.load({
               commandId: COMMAND_ID,
               order: 40,
               title: () => 'Web Agent',
-              description: () => '按会话一键启动并连接 Gemini / ChatGPT / DeepSeek',
+              description: () => '连接网页 AI 助手',
               icon: WebAiGuideIcon,
             },
           ],

@@ -222,10 +222,10 @@ export function createFloatingBar(
       button.perm-ask { background: rgba(210,153,34,0.18); border-color: #d29922; color: var(--fg); }
       button.perm-readonly { background: rgba(56,139,253,0.18); border-color: #388bfd; color: var(--fg); }
       button.perm-full { background: #1d6f42; border-color: #2ea043; color: #fff; }
-      .perm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
-      .groups { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
-      .groups-title { font-size: 10px; color: var(--muted); }
-      .group-pill { font-size: 10px; padding: 2px 7px; opacity: 0.5; }
+      .perm-row { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+      .groups { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0; }
+      .groups-title { font-size: 10px; color: var(--muted); flex: 0 0 auto; white-space: nowrap; }
+      .group-pill { font-size: 10px; padding: 2px 7px; opacity: 0.5; white-space: nowrap; flex: 0 0 auto; }
       .group-pill.on { opacity: 1; background: #1d6f42; border-color: #2ea043; color: #fff; }
       button.danger { background: #da3633; border-color: #f85149; color: #fff; font-weight: 600; }
       button.danger:hover { background: #b62324; }
@@ -305,10 +305,10 @@ export function createFloatingBar(
           <select id="session-select" title="选择要绑定的 DSH 会话；自动跟随 = 当前活跃会话"></select>
           <button id="session-refresh" title="刷新会话列表">↻</button>
         </div>
-        <div class="perm-head">
-          <span class="groups-title" id="groups-title">DSH 工具权限</span>
+        <div class="perm-row">
+          <span class="groups-title" id="groups-title">工具权限</span>
+          <div class="groups" id="groups"></div>
         </div>
-        <div class="groups" id="groups"></div>
         <div class="pending hidden" id="pending">
           <div class="pending-title" id="pending-title">待执行 0 个工具</div>
           <div class="tags" id="pending-tags"></div>
