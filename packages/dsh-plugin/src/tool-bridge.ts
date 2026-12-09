@@ -16,6 +16,36 @@ import type {
   ToolsListResult,
 } from '@dsh-web-agent/protocol'
 import type { LocalWsGateway } from './gateway.js'
+import {
+  agentStatus,
+  assistantMessageBlocks,
+  assistantStreamText,
+  canAwaitIdle,
+  canFollowup,
+  cancelAgent,
+  detectPresentationMode as compatDetectPresentationMode,
+  executeTools,
+  flattenBlocks,
+  followupAgent,
+  getSkillDefinition,
+  isAssistantEvent,
+  listSkills,
+  listToolDefinitions,
+  resolveApprovalPolicy,
+  resolveSandboxMode,
+  sessionCwd,
+  sessionIdOf,
+  sessionSeq,
+  snapshotEvents,
+  startIsolatedRun,
+  subscribeSessionEvents,
+  subagentsFacadeFromService,
+  titleOfAgent as compatTitleOfAgent,
+  toSessionSummary as compatToSessionSummary,
+  tryCancelAgentSync,
+  waitForSubagentTreeWork,
+  whenAgentIdle,
+} from './dsh-compat.js'
 
 export interface DshContentBlock {
   readonly type: string
@@ -467,15 +497,7 @@ function listRegisteredTools(
   tools: DshToolsService,
   agent: DshAgent | undefined,
 ): readonly DshToolDefinition[] {
-  const obj = tools as unknown as Record<string, unknown>
-  // Prefer the real contract (`definitions`/`schemas`, scope = Agent) before
-  // falling back to the legacy `getAll` listing shape.
-  for (const method of ['definitions', 'schemas', 'getAll'] as const) {
-    if (typeof obj[method] === 'function') {
-      return (obj[method] as (scope?: unknown) => readonly DshToolDefinition[]).call(tools, agent)
-    }
-  }
-  throw new Error('Unsupported ctx.tools listing API: expected definitions, schemas, or getAll')
+  return listToolDefinitions(tools, agent)
 }
 
 function toExposed(tool: DshToolDefinition): ExposedToolSchema {
@@ -502,12 +524,7 @@ function serializeResourceBase(base: DshSkillResourceBase | undefined): string |
 }
 
 function flattenContent(blocks: readonly DshContentBlock[]): string {
-  return blocks
-    .map((block) => {
-      if (typeof block.text === 'string') return block.text
-      return JSON.stringify(block)
-    })
-    .join('\n')
+  return flattenBlocks(blocks)
 }
 
 function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -569,33 +586,7 @@ async function abortSessionAgent(
   agent: DshAgent,
   timeoutMs = 8000,
 ): Promise<{ ok: boolean; message?: string }> {
-  if (agent.status !== 'running') return { ok: true }
-  if (typeof agent.cancel !== 'function') {
-    return { ok: false, message: 'NO_ABORT_API: this DSH Agent exposes no cancel()/abort API' }
-  }
-  try {
-    agent.cancel({ kind: 'user' }, { keepInbox: true })
-  } catch (err) {
-    return { ok: false, message: 'ABORT_FAILED: ' + (err instanceof Error ? err.message : String(err)) }
-  }
-  const deadline = Date.now() + timeoutMs
-  while (agent.status === 'running' && Date.now() < deadline) {
-    if (typeof agent.whenIdle === 'function') {
-      const remaining = Math.max(1, deadline - Date.now())
-      try {
-        await Promise.race([
-          agent.whenIdle(),
-          new Promise<void>((resolve) => setTimeout(resolve, remaining)),
-        ])
-      } catch {
-        // keep polling status until deadline
-      }
-    } else {
-      await new Promise<void>((resolve) => setTimeout(resolve, 50))
-    }
-  }
-  if (agent.status === 'running') return { ok: false, message: 'ABORT_TIMEOUT: agent stayed running after cancel()' }
-  return { ok: true }
+  return await cancelAgent(agent, timeoutMs)
 }
 
 /**
@@ -611,58 +602,18 @@ async function executeIsolatedDelegation(
   signal: AbortSignal,
   exclude: readonly string[] | undefined,
 ): Promise<{ text: string; isError: boolean }> {
-  const canStart = typeof subagents?.startActivation === 'function' || typeof subagents?.start === 'function'
-  if (!subagents || !canStart) {
-    return {
-      text: 'ISOLATED_UNAVAILABLE: DSH native subagents service is unavailable (resolved via ctx.subagents ?? ctx.get("subagents"); expected startActivation(spec) or start(name, request)); use mode="session" instead.',
-      isError: true,
-    }
-  }
-  const excluded = new Set(exclude ?? ['web-ai'])
-  const listed = (subagents.list?.() ?? []).filter((name) => !excluded.has(name))
-  // 0.2.2-rc.5 has no list(); probe known in-process provider names instead.
-  const candidates = listed.length > 0
-    ? listed
-    : ['spawn', 'fork'].filter((name) => !excluded.has(name) && subagents.getProvider?.(name) !== undefined)
-  const provider = candidates.includes('spawn')
-    ? 'spawn'
-    : (candidates.find((name) => subagents.getProvider?.(name)?.inheritsParentContext === false) ?? candidates[0])
-  if (!provider) {
-    return {
-      text: 'ISOLATED_UNAVAILABLE: no isolated subagent provider is registered (available: '
-        + ((subagents.list?.() ?? []).join(', ') || 'none')
-        + '); use mode="session" instead.',
-      isError: true,
-    }
-  }
   const promptText = buildDelegationPrompt(rawTask, rawContext).join('\n')
-  let run: DshSubagentRunnerRun
-  try {
-    if (typeof subagents.startActivation === 'function') {
-      const activation = await subagents.startActivation({
-        provider,
-        label: 'web-ai isolated',
-        prompt: [{ type: 'text', text: promptText }],
-        parent: agent,
-        signal,
-        delivery: 'caller',
-      })
-      run = {
-        id: activation.childId,
-        result: activation.result,
-        dispose: async () => { await activation.dispose() },
-      }
-    } else {
-      run = await subagents.start!(provider, {
-        parent: agent,
-        prompt: [{ type: 'text', text: promptText }],
-        signal,
-        label: 'web-ai isolated',
-      })
-    }
-  } catch (err) {
-    return { text: 'ISOLATED_DELEGATE_FAILED: ' + (err instanceof Error ? err.message : String(err)), isError: true }
+  const started = await startIsolatedRun(subagentsFacadeFromService(subagents), {
+    agent,
+    promptText,
+    signal,
+    ...(exclude === undefined ? {} : { exclude }),
+    label: 'web-ai isolated',
+  })
+  if (!started.ok || !started.run) {
+    return { text: started.text ?? 'ISOLATED_DELEGATE_FAILED: unknown isolated start error', isError: true }
   }
+  const run = started.run
   try {
     const res = await run.result
     const text = flattenContent(res.output ?? []).trim()
@@ -699,7 +650,7 @@ async function executeMainAgentDelegation(
   if (mode === 'isolated') {
     return await executeIsolatedDelegation(agent, subagents, rawTask, rawContext, signal, options.isolatedProviderExclude)
   }
-  if (typeof agent.followup !== 'function' || typeof agent.whenIdle !== 'function') {
+  if (!canFollowup(agent) || !canAwaitIdle(agent)) {
     return {
       text: 'MAIN_AGENT_UNAVAILABLE: active DSH Agent does not expose followup()/whenIdle() for delegation.',
       isError: true,
@@ -707,35 +658,28 @@ async function executeMainAgentDelegation(
   }
   const promptParts = buildDelegationPrompt(rawTask, rawContext)
 
-  const startSeq = agent.session?.seq ?? 0
+  const startSeq = sessionSeq(agent) ?? 0
   let lastAssistantBlocks: readonly DshContentBlock[] | undefined
   const streamedFallback: string[] = []
 
   const foldEvent = (ev: DshSessionEventLike | undefined): void => {
     if (!ev || (typeof ev.seq === 'number' && ev.seq <= startSeq)) return
-    if (ev.type === 'assistant/message') {
-      const blocks = ev.data?.message?.content
-      if (Array.isArray(blocks) && blocks.length > 0) {
-        lastAssistantBlocks = blocks
-        streamedFallback.length = 0
-        return
-      }
+    const blocks = isAssistantEvent(ev) ? assistantMessageBlocks(ev) : undefined
+    if (blocks) {
+      lastAssistantBlocks = blocks
+      streamedFallback.length = 0
+      return
     }
-    if (ev.type === 'assistant/message' || ev.type === 'assistant/attempt') {
-      if (lastAssistantBlocks === undefined) {
-        const text = extractStreamText(ev.data?.stream)
-        if (text) streamedFallback.push(text)
-      }
+    if (isAssistantEvent(ev) && lastAssistantBlocks === undefined) {
+      const text = assistantStreamText(ev)
+      if (text) streamedFallback.push(text)
     }
   }
 
-  const unsubscribe = agent.ctx?.on?.('session/event', (session: unknown, event: unknown) => {
-    if (agent.session && session !== agent.session) return
-    foldEvent(event as DshSessionEventLike)
-  })
+  const unsubscribe = subscribeSessionEvents(agent, foldEvent)
 
   try {
-    agent.followup({
+    followupAgent(agent, {
       id: randomUUID(),
       role: 'user',
       content: [{ type: 'text', text: promptParts.join('\n') }],
@@ -744,22 +688,20 @@ async function executeMainAgentDelegation(
 
     // Converge until both the main agent and any subagents it spawned settle.
     while (!signal.aborted) {
-      await waitWithSignal(agent.whenIdle(), signal)
-      const idleSeq = agent.session?.seq
-      const hasTreeWork = subagents?.waitForTreeWork
-        ? await waitWithSignal(subagents.waitForTreeWork(agent), signal)
-        : false
+      await waitWithSignal(whenAgentIdle(agent), signal)
+      const idleSeq = sessionSeq(agent)
+      const hasTreeWork = await waitWithSignal(waitForSubagentTreeWork(subagents, agent), signal)
       if (
         !hasTreeWork &&
-        (agent.status === undefined || agent.status === 'idle') &&
-        agent.session?.seq === idleSeq
+        (agentStatus(agent) === undefined || agentStatus(agent) === 'idle') &&
+        sessionSeq(agent) === idleSeq
       ) {
         break
       }
     }
 
     if (lastAssistantBlocks === undefined && streamedFallback.length === 0) {
-      const snapshot = agent.session?.snapshotEvents?.() ?? []
+      const snapshot = snapshotEvents(agent)
       for (const ev of snapshot) foldEvent(ev)
     }
 
@@ -779,7 +721,7 @@ async function executeMainAgentDelegation(
     }
     return { text: finalText, isError: false }
   } finally {
-    unsubscribe?.()
+    unsubscribe()
   }
 }
 
@@ -945,25 +887,12 @@ export function attachToolBridge(
     return options.getAgent?.()
   }
 
-  const titleOf = (agent: DshAgent): string | undefined => {
-    try {
-      const title = options.sessionTitle?.get(agent.session)?.title
-      return typeof title === 'string' && title.trim() ? title.trim() : undefined
-    } catch {
-      return undefined
-    }
-  }
+  const titleOf = (agent: DshAgent): string | undefined =>
+    compatTitleOfAgent(options.sessionTitle, agent)
 
   /** Project one Agent into the wire SessionSummary shape. */
-  const toSessionSummary = (agent: DshAgent): SessionSummary => {
-    const title = titleOf(agent)
-    const cwd = agent.session?.header?.cwd
-    const summary: { sessionId: string; title?: string; cwd?: string; status?: string } = { sessionId: agent.id }
-    if (title !== undefined) summary.title = title
-    if (cwd !== undefined) summary.cwd = cwd
-    if (agent.status !== undefined) summary.status = agent.status
-    return summary
-  }
+  const toSessionSummary = (agent: DshAgent): SessionSummary =>
+    compatToSessionSummary(agent, titleOf(agent))
 
   /** Snapshot cache key: one entry per client+tab, so switching the bound session in a tab diffs correctly. */
   const snapshotKey = (clientId: string, tabId: number): string =>
@@ -997,7 +926,7 @@ export function attachToolBridge(
       controller: new AbortController(),
       mode,
       agent,
-      sessionId: agent.id,
+      sessionId: sessionIdOf(agent),
       cancelRequested: false,
       status: 'running',
       done,
@@ -1083,46 +1012,17 @@ export function attachToolBridge(
   const detectPresentationMode = async (
     agent: DshAgent | undefined,
   ): Promise<'native' | 'ptc' | 'both'> => {
-    try {
-      if (options.systemPrompt?.assemble) {
-        const assembly = await options.systemPrompt.assemble({ agent, scope: agent })
-        const names = assembly.tools.map((tool) => tool.name)
-        if (names.includes(RUN_CODE_TOOL_NAME)) {
-          return names.length === 1 ? 'ptc' : 'both'
-        }
-        return 'native'
-      }
-    } catch {
-      // fall through to the listing probe
-    }
-    try {
-      const defs = listRegisteredTools(tools, agent)
-      return defs.some((def) => def.name === RUN_CODE_TOOL_NAME) ? 'ptc' : 'native'
-    } catch {
-      return 'native'
-    }
+    return await compatDetectPresentationMode(options.systemPrompt, tools, agent)
   }
 
   const collectSnapshot = async (agent: DshAgent | undefined): Promise<ContextSnapshot> => {
-    const cwd = agent?.session?.header?.cwd
-    let sandboxMode: string | undefined
-    try {
-      sandboxMode = options.sandboxPolicy?.resolve({ session: agent?.session })?.mode
-    } catch {
-      sandboxMode = undefined
-    }
-    let approvalPolicy: string | undefined
-    try {
-      approvalPolicy = options.approval?.overrideOf?.(agent?.session)
-        ?? options.approval?.config?.policy
-        ?? 'ask'
-    } catch {
-      approvalPolicy = 'ask'
-    }
+    const cwd = agent ? sessionCwd(agent) : undefined
+    const sandboxMode = resolveSandboxMode(options.sandboxPolicy, agent?.session)
+    const approvalPolicy: string | undefined = resolveApprovalPolicy(options.approval, agent?.session)
     const presentationMode = await detectPresentationMode(agent)
     let skills: SkillCatalogEntry[] = []
     try {
-      const listed = await options.skills?.list({ cwd, scope: agent })
+      const listed = await listSkills(options.skills, { cwd, scope: agent })
       skills = (listed ?? []).map((skill) => {
         const resourceBase = serializeResourceBase(skill.resourceBase)
         return {
@@ -1142,7 +1042,7 @@ export function attachToolBridge(
     } catch {
       projectInstructions = undefined
     }
-    const sessionId = agent?.id
+    const sessionId = agent ? sessionIdOf(agent) : undefined
     const runtimeContext: RuntimeContextInfo = {
       ...(sessionId === undefined ? {} : { sessionId }),
       ...(cwd === undefined ? {} : { cwd }),
@@ -1222,24 +1122,19 @@ export function attachToolBridge(
       return { text: 'SKILL_SERVICE_UNAVAILABLE: no DSH skills service is mounted.', isError: true }
     }
     const lookup: DshSkillLookupOptions = {
-      cwd: agent.session?.header?.cwd,
+      cwd: sessionCwd(agent),
       signal,
       scope: agent,
     }
     let definition: DshSkillDefinition | undefined
     try {
-      definition = await options.skills.get(rawName, lookup)
+      definition = await getSkillDefinition(options.skills, rawName, lookup)
     } catch (err) {
       return { text: '读取 skill 失败：' + (err instanceof Error ? err.message : String(err)), isError: true }
     }
     if (!definition) {
-      let available = ''
-      try {
-        const listed = await options.skills.list(lookup)
-        available = listed.map((skill) => skill.name).join(', ')
-      } catch {
-        available = ''
-      }
+      const listed = await listSkills(options.skills, lookup)
+      const available = listed.map((skill) => skill.name).join(', ')
       return {
         text: '未知 skill "' + rawName + '"。可用 skills：' + (available || '(无)'),
         isError: true,
@@ -1278,7 +1173,7 @@ export function attachToolBridge(
     if (!rawPath) {
       return { text: 'dsh_attach_file requires a non-empty "path" argument.', isError: true }
     }
-    const cwd = agent.session?.header?.cwd
+    const cwd = sessionCwd(agent)
     const fullPath = isAbsolute(rawPath) ? rawPath : cwd ? join(cwd, rawPath) : rawPath
     let stats
     try {
@@ -1358,7 +1253,7 @@ export function attachToolBridge(
       const agent = resolveAgent(params?.targetSessionId)
       const snapshot = await collectSnapshot(agent)
       snapshots.set(snapshotKey(clientId, params.tabId), snapshot)
-      if (agent) options.onSessionBound?.(clientId, params.tabId, agent.id)
+      if (agent) options.onSessionBound?.(clientId, params.tabId, sessionIdOf(agent))
 
       // `run_code` is never exposed for direct top-level invocation: doing so on
       // an idle agent writes tool/ptc-dispatch-* outside an open turn and corrupts
@@ -1433,10 +1328,10 @@ export function attachToolBridge(
           isError: true,
         }
       }
-      options.onSessionBound?.(clientId, params.tabId, agent.id)
+      options.onSessionBound?.(clientId, params.tabId, sessionIdOf(agent))
 
       const controller = new AbortController()
-      activeCalls.set(params.callId, { controller, clientId, sessionId: agent.id })
+      activeCalls.set(params.callId, { controller, clientId, sessionId: sessionIdOf(agent) })
 
       try {
         if (isAttachCall) {
@@ -1508,7 +1403,7 @@ export function attachToolBridge(
         if (isDelegateCall) {
           const delegateMode = params.args?.mode === 'isolated' ? 'isolated' : 'session'
           // Never silently queue a second session-mode delegation on a busy session.
-          if (delegateMode === 'session' && (agent.status === 'running' || hasRunningSessionJob(agent.id))) {
+          if (delegateMode === 'session' && (agentStatus(agent) === 'running' || hasRunningSessionJob(sessionIdOf(agent)))) {
             return await finalizeResult(
               params.callId,
               'SESSION_BUSY: 当前会话正在运行其他任务，无法再执行 session 模式委派。请等待其完成、先取消，或改用 mode="isolated"。',
@@ -1539,7 +1434,7 @@ export function attachToolBridge(
           return await finalizeResult(params.callId, delegated.text, delegated.isError, update)
         }
 
-        const batch = await tools.execute({
+        const batch = await executeTools(tools, {
           calls: [
             {
               type: 'tool-call',
@@ -1620,11 +1515,7 @@ export function attachToolBridge(
     for (const job of delegateJobs.values()) {
       if (job.status !== 'running') continue
       if (job.mode === 'session') {
-        try {
-          job.agent.cancel?.({ kind: 'user' }, { keepInbox: true })
-        } catch {
-          // best-effort real abort during teardown
-        }
+        tryCancelAgentSync(job.agent)
       }
       job.cancelRequested = true
       job.controller.abort(new Error('Tool bridge disposed'))

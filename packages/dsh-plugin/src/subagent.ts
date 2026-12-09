@@ -27,7 +27,6 @@ export interface DshSubagentProvider {
   readonly name: string
   readonly capabilities: {
     readonly agentOptions: boolean
-    readonly agentPreset: boolean
     readonly outputSchema: boolean
     readonly depthLimit: boolean
   }
@@ -81,7 +80,6 @@ export function createWebAiSubagentProvider(
     name: options.providerName ?? 'web-ai',
     capabilities: {
       agentOptions: false,
-      agentPreset: true,
       outputSchema: false,
       depthLimit: true,
     },

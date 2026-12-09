@@ -536,13 +536,26 @@ window.__ModuleLoader__.load({
       );
     }
 
-    exports.inject = ['slots', 'sidebarRightTabs', 'sidebarRight'];
+    // Single frontend-host adapter area: all DSH web-shell bindings live here
+    // behind defensive feature detection, so optional services (shortcuts /
+    // sidebarRight / slots) never crash the panel.
+    function safeEffect(ctx, callback) {
+      if (!ctx || typeof ctx.effect !== 'function') return undefined;
+      try {
+        return ctx.effect(callback);
+      } catch {
+        return undefined;
+      }
+    }
 
-    exports.apply = function apply(ctx) {
-      if (typeof ctx.inject === 'function') {
+    function registerShortcut(ctx) {
+      if (typeof ctx.inject !== 'function') return;
+      try {
         ctx.inject(['shortcuts'], (sCtx) => {
-          sCtx.effect(() =>
-            sCtx.shortcuts.register({
+          const shortcuts = sCtx && sCtx.shortcuts;
+          if (!shortcuts || typeof shortcuts.register !== 'function') return;
+          safeEffect(sCtx, () =>
+            shortcuts.register({
               id: COMMAND_ID,
               label: () => 'Web Agent',
               aliases: ['web ai', 'web-ai', 'gemini'],
@@ -556,22 +569,34 @@ window.__ModuleLoader__.load({
               regions: ['page', 'editable', 'terminal'],
               modals: [],
               resolve: ({ target: element }) => {
-                const target = ctx.sidebarRight.commandTarget(element);
+                const sidebarRight = ctx.sidebarRight;
+                if (!sidebarRight || typeof sidebarRight.commandTarget !== 'function') {
+                  return { status: 'blocked', reason: '请先打开一个会话' };
+                }
+                const target = sidebarRight.commandTarget(element);
                 if (target === undefined) return { status: 'blocked', reason: '请先打开一个会话' };
                 return {
                   status: 'handled',
                   run: () => {
-                    ctx.sidebarRight.openTabFromTarget(WEB_AI_KIND, target);
+                    if (typeof sidebarRight.openTabFromTarget === 'function') {
+                      sidebarRight.openTabFromTarget(WEB_AI_KIND, target);
+                    }
                   },
                 };
               },
             }),
           );
         });
+      } catch {
+        // shortcuts are optional
       }
+    }
 
-      ctx.effect(() =>
-        ctx.sidebarRightTabs.register({
+    function registerSidebarTab(ctx) {
+      const sidebarRightTabs = ctx.sidebarRightTabs;
+      if (!sidebarRightTabs || typeof sidebarRightTabs.register !== 'function') return;
+      safeEffect(ctx, () =>
+        sidebarRightTabs.register({
           id: WEB_AI_ID,
           kind: WEB_AI_KIND,
           priority: 'extension',
@@ -588,18 +613,34 @@ window.__ModuleLoader__.load({
           ],
         }),
       );
+    }
 
-      ctx.effect(() =>
-        ctx.slots.inject('sidebar.right.pane.tab', () =>
-          ctx.slots.register({ name: 'sidebar.right.pane.tab', key: WEB_AI_ID }, WebAiPanel),
+    function registerSlots(ctx) {
+      const slots = ctx.slots;
+      if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') return;
+      safeEffect(ctx, () =>
+        slots.inject('sidebar.right.pane.tab', () =>
+          slots.register({ name: 'sidebar.right.pane.tab', key: WEB_AI_ID }, WebAiPanel),
         ),
       );
-
-      ctx.effect(() =>
-        ctx.slots.inject('sidebar.right.pane.tab.title', () =>
-          ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: WEB_AI_ID }, WebAiTitle),
+      safeEffect(ctx, () =>
+        slots.inject('sidebar.right.pane.tab.title', () =>
+          slots.register({ name: 'sidebar.right.pane.tab.title', key: WEB_AI_ID }, WebAiTitle),
         ),
       );
+    }
+
+    function registerDshPanel(ctx) {
+      if (!ctx || typeof ctx !== 'object') return;
+      registerShortcut(ctx);
+      registerSidebarTab(ctx);
+      registerSlots(ctx);
+    }
+
+    exports.inject = ['slots', 'sidebarRightTabs', 'sidebarRight'];
+
+    exports.apply = function apply(ctx) {
+      registerDshPanel(ctx);
     };
 
     return module.exports;
