@@ -11,7 +11,6 @@
   - 直接桥接 DSH 原生 `ctx.tools`（文件读写、检索、会话历史、Skill、终端等），自动截断超长输出并落盘 `spill`。
   - 内置 **`dsh_delegate`** 双模式委派：`mode: 'session'`（默认，在当前绑定会话内多轮连续修改）与 `mode: 'isolated'`（基于绑定会话 cwd/权限/skills 派生一次性干净子 Agent，零污染主会话）；两者均支持 `async: true` + `dsh_delegate_status` 轮询、`dsh_delegate_cancel` 取消，可并发多个 isolated 任务。
   - **多会话显式绑定与防串台**：每个网页标签页独立维护 `targetSessionId`（默认自动跟随活跃 DSH 会话，可手动锁定到指定会话，按 origin+pathname 持久化）；`tools.list` 返回 `sessionInfo` 与 `availableSessions`，切换会话自动触发 `contextUpdate` 并刷新 cwd / AGENTS.md / skills；结果回填前校验页面未切换对话，杜绝跨会话串台。
-  - **纯 CSS 消息折叠**：仅给桥接工具消息气泡外层打 `data-dsh-compact` 属性并用 CSS 压扁，绝不插入子节点、绝不改子节点 display，零闪烁；悬浮条可开关并持久化。
   - 网页悬浮条支持实时红/绿连接灯、一键「注入工具」、`请求 / 只读 / 全权` 三档审批切换、会话绑定下拉（自动跟随 / 锁定指定会话）、自由拖拽与滚动日志抽屉。
 - **方向 B（DSH 本体 → 网页 AI）**：
   - 将网页端注册为外部 `SubagentProvider`（`web-ai` / `web_ai_subagent`），DSH 主模型可按任务级委派网页端完成架构评审或长上下文分析，避开高频 step 风控与系统提示词冲突。

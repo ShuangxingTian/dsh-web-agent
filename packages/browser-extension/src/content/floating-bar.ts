@@ -38,7 +38,6 @@ export interface PendingItem {
 export interface FloatingBarCallbacks {
   onCyclePermissionMode: (mode: PermissionMode) => void
   onGroupsChanged: (groups: Record<ToolGroup, boolean>) => void
-  onFoldProcessChange: (enabled: boolean) => void
   onBindSession: (sessionId: string) => void
   onRefreshSessions: () => void
   onDrawerOpened?: () => void
@@ -63,8 +62,6 @@ export interface FloatingBarHandle {
   getPermissionMode(): PermissionMode
   /** Current enabled tool-group switches. */
   getEnabledGroups(): Record<ToolGroup, boolean>
-  /** Whether auto-folding (CSS message compaction) is enabled. */
-  getFoldProcess(): boolean
   /** Current UI theme. */
   getTheme(): FloatingBarTheme
   /** Update the bound-session label, selector options, and current selection. */
@@ -80,7 +77,6 @@ const THEME_KEY = 'floatingBarTheme'
 const LOGS_KEY_PREFIX = 'dsh-web-agent:logs:'
 const PERMISSION_KEY = 'permissionMode'
 const GROUPS_KEY = 'toolGroups'
-const FOLD_KEY = 'foldProcess'
 const OLD_AUTO_KEY = 'autoApprove'
 const MAX_LOGS = 50
 const MARGIN = 8
@@ -311,7 +307,6 @@ export function createFloatingBar(
         </div>
         <div class="perm-head">
           <span class="groups-title" id="groups-title">DSH 工具权限</span>
-          <button id="fold-toggle" class="group-pill on" title="切换是否自动折叠工具调用/回填/注入过程">折叠: 开</button>
         </div>
         <div class="groups" id="groups"></div>
         <div class="pending hidden" id="pending">
@@ -350,7 +345,6 @@ export function createFloatingBar(
   const dismissBtn = q<HTMLButtonElement>('dismiss')
   const logsEl = q<HTMLDivElement>('logs')
   const groupsEl = q<HTMLDivElement>('groups')
-  const foldToggle = q<HTMLButtonElement>('fold-toggle')
   const siteLabel = q<HTMLDivElement>('site-label')
   const sessionSelect = q<HTMLSelectElement>('session-select')
   const sessionRefresh = q<HTMLButtonElement>('session-refresh')
@@ -358,7 +352,6 @@ export function createFloatingBar(
   const logs: LogEntry[] = []
   let permissionMode: PermissionMode = 'ask'
   let groups: Record<ToolGroup, boolean> = { ...DEFAULT_ENABLED_GROUPS }
-  let foldProcess = true
   let sessionInfo: SessionSummary | undefined
   let availableSessions: readonly SessionSummary[] = []
   let selectedSessionId = ''
@@ -457,45 +450,6 @@ export function createFloatingBar(
   } catch {
     // ignore
   }
-
-  // ---------------------------------------------------------------------
-  // Auto-fold bridge messages toggle, persisted in chrome.storage.local
-  // ---------------------------------------------------------------------
-  const applyFold = (enabled: boolean): void => {
-    foldProcess = enabled
-    foldToggle.textContent = '折叠: ' + (enabled ? '开' : '关')
-    foldToggle.classList.toggle('on', enabled)
-    foldToggle.title = enabled ? '当前已开启自动折叠，点击关闭' : '当前已关闭自动折叠，点击开启'
-    try {
-      callbacks.onFoldProcessChange(enabled)
-    } catch {
-      // ignore
-    }
-  }
-  applyFold(true)
-  try {
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      void chrome.storage.local
-        .get(FOLD_KEY)
-        .then((stored) => {
-          const rec = (stored ?? {}) as Record<string, unknown>
-          if (typeof rec[FOLD_KEY] === 'boolean') applyFold(rec[FOLD_KEY])
-        })
-        .catch(() => undefined)
-    }
-  } catch {
-    // ignore
-  }
-  foldToggle.addEventListener('click', () => {
-    applyFold(!foldProcess)
-    try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        void chrome.storage.local.set({ [FOLD_KEY]: foldProcess }).catch(() => undefined)
-      }
-    } catch {
-      // ignore
-    }
-  })
 
   // ---------------------------------------------------------------------
   // Status + logs
@@ -928,7 +882,6 @@ export function createFloatingBar(
     setExecuting,
     getPermissionMode: () => permissionMode,
     getEnabledGroups: () => ({ ...groups }),
-    getFoldProcess: () => foldProcess,
     getTheme: () => theme,
     setSessions,
     showPendingApproval,

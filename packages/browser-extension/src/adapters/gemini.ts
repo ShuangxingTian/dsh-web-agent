@@ -86,18 +86,6 @@ export const geminiAdapter: SiteAdapter = {
     match.element.click()
   },
 
-  getMessageElements(): { element: HTMLElement; role: 'user' | 'assistant' }[] {
-    // Single DOM-ordered query; drop nested duplicates (e.g. user-query and its
-    // inner .user-query-container) so each bubble is marked exactly once.
-    const nodes = Array.from(
-      document.querySelectorAll<HTMLElement>('model-response, user-query, .user-query-container'),
-    )
-    const outermost = nodes.filter((el) => !nodes.some((other) => other !== el && other.contains(el)))
-    return outermost.map((el) => ({
-      element: el,
-      role: (el.tagName.toLowerCase() === 'model-response' ? 'assistant' : 'user') as 'user' | 'assistant',
-    }))
-  },
 
   readLatestResponse(): LatestResponseSnapshot | null {
     for (const selector of RESPONSE_SELECTORS) {

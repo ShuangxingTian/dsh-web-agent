@@ -29,8 +29,6 @@ export interface SiteAdapter {
   submit(): Promise<void>
   stop(): Promise<void>
   startNewChat(): Promise<void>
-  /** Per-message bubble containers (not whole-page wrappers), in DOM order. */
-  getMessageElements?(): { element: HTMLElement; role: 'user' | 'assistant' }[]
   readLatestResponse(): LatestResponseSnapshot | null
 }
 

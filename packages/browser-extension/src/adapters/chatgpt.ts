@@ -76,16 +76,6 @@ export const chatgptAdapter: SiteAdapter = {
     match.element.click()
   },
 
-  getMessageElements(): { element: HTMLElement; role: 'user' | 'assistant' }[] {
-    const out: { element: HTMLElement; role: 'user' | 'assistant' }[] = []
-    for (const el of document.querySelectorAll<HTMLElement>('[data-message-author-role="assistant"]')) {
-      out.push({ element: el, role: 'assistant' })
-    }
-    for (const el of document.querySelectorAll<HTMLElement>('[data-message-author-role="user"]')) {
-      out.push({ element: el, role: 'user' })
-    }
-    return out
-  },
 
   readLatestResponse(): LatestResponseSnapshot | null {
     for (const selector of RESPONSE_SELECTORS) {

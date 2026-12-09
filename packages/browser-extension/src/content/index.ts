@@ -9,7 +9,6 @@ import type {
 } from '@dsh-web-agent/protocol'
 import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/index.js'
 import { createFloatingBar } from './floating-bar.js'
-import { createMessageCompactor, type MessageCompactorHandle } from './message-compact.js'
 import { buildHandoffPrompt, buildToolsSystemPrompt } from './prompt-builder.js'
 import {
   formatToolResultsForWeb,
@@ -98,7 +97,6 @@ function bootstrapContentScript(): void {
   let lastObservedAt = 0
   const processedKeys = new Set<string>()
   let preexistingMessageId = ''
-  let compactor: MessageCompactorHandle | null = null
   // Per-tab explicit DSH session binding ('' = auto-follow the active session).
   let targetSessionId = ''
   const bindStorageKey = 'dsh_target_session:' + window.location.origin + window.location.pathname
@@ -274,9 +272,6 @@ function bootstrapContentScript(): void {
     onGroupsChanged() {
       // Group switches take effect on the next injection / tool call.
     },
-    onFoldProcessChange(enabled) {
-      compactor?.setEnabled(enabled)
-    },
     onBindSession(sessionId) {
       targetSessionId = sessionId || ''
       persistBinding(targetSessionId)
@@ -369,13 +364,6 @@ function bootstrapContentScript(): void {
       ui.setStatus(err instanceof Error ? err.message : '拉取工具失败', 'error')
     }
   }
-
-  // Pure-CSS, zero-flicker compaction of bridge-protocol messages (tool calls /
-  // results / injected prompt). Only sets data-dsh-compact on the bubble itself.
-  compactor = createMessageCompactor({
-    adapter,
-    enabled: ui.getFoldProcess(),
-  })
 
   // Treat the message already on screen as pre-existing so a page refresh does
   // not replay historical ```json tool blocks or fire stale tool calls.
