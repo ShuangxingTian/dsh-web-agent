@@ -1,18 +1,33 @@
 /**
  * Draggable, collapsible Shadow-DOM floating control bar for the DSH Web Agent
- * content script. Collapsed it is a compact pill; expanded it shows a 300px
- * frosted drawer with the current status, pending-approval list and a rolling
- * log. The leftmost element is a single 10px connection status dot; pulling the
- * dot (or any non-button blank area of the pill) drags the bar. Position is
- * persisted per origin in localStorage.
+ * content script. Collapsed it is a compact pill; expanded it shows a frosted
+ * drawer with the current status, pending-approval list and a rolling log.
+ *
+ * The outer .wrap is the single width authority: the pill is a normal flex
+ * item and the drawer is absolutely positioned with left:0 / width:100%, so the
+ * collapsed pill and the expanded drawer always share exactly the same
+ * left/right edges (no horizontal jump when toggling).
+ *
+ * The leftmost element is a clickable connection status dot (click = reconnect);
+ * pulling any non-button blank area of the pill drags the bar. Position is
+ * persisted per origin in localStorage, theme in chrome.storage.local.
  */
 
 export type BarStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
 
+export type FloatingBarTheme = 'light' | 'dark'
+
+export interface PendingItem {
+  readonly name: string
+  readonly purpose?: string
+}
+
 export interface FloatingBarCallbacks {
-  onToggleBridge: (enabled: boolean) => void
   onToggleAutoApprove: (enabled: boolean) => void
   onInjectTools: () => void
+  onHandoff: () => void
+  onReconnect: () => void
+  onInterrupt: () => void
   onApprovePending: () => void
   onDismissPending: () => void
 }
@@ -24,14 +39,18 @@ export interface FloatingBarHandle {
   appendLog(text: string, level?: BarStatusLevel): void
   /** Drive the DSH connection dot: true = green (#2ea043), false = red (#f85149). */
   setConnected(connected: boolean): void
-  /** Show the pending tool list, expand the drawer and show the count badge. */
-  showPendingApproval(toolNames: readonly string[]): void
+  /** Show/hide the dynamic red "中断" (interrupt) button while a tool call runs. */
+  setExecuting(executing: boolean): void
+  /** Show the pending tool list (with optional purpose), expand the drawer and show the count badge. */
+  showPendingApproval(items: readonly PendingItem[]): void
   /** Hide the pending section and badge (also collapses the drawer). */
   hidePendingApproval(): void
 }
 
 const POS_KEY = 'dsh-web-agent-bar-pos'
-const MAX_LOGS = 20
+const THEME_KEY = 'floatingBarTheme'
+const LOGS_KEY_PREFIX = 'dsh-web-agent:logs:'
+const MAX_LOGS = 50
 const MARGIN = 8
 const DRAG_THRESHOLD = 4
 
@@ -55,7 +74,33 @@ interface LogEntry {
 function timeStamp(): string {
   const d = new Date()
   const pad = (n: number): string => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds())
+}
+
+function persistTheme(theme: FloatingBarTheme): void {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local.set({ [THEME_KEY]: theme }).catch(() => undefined)
+    }
+  } catch {
+    // storage unavailable — non-fatal
+  }
+}
+
+function loadStoredTheme(cb: (theme: FloatingBarTheme) => void): void {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local
+        .get(THEME_KEY)
+        .then((stored) => {
+          const value = (stored as Record<string, unknown> | undefined)?.[THEME_KEY]
+          if (value === 'light' || value === 'dark') cb(value)
+        })
+        .catch(() => undefined)
+    }
+  } catch {
+    // storage unavailable — keep default
+  }
 }
 
 export function createFloatingBar(
@@ -71,31 +116,84 @@ export function createFloatingBar(
   shadow.innerHTML = `
     <style>
       :host { all: initial; }
-      .pill {
-        display: inline-flex; align-items: center; gap: 6px;
-        padding: 6px 8px; border-radius: 999px;
-        background: rgba(18, 20, 26, 0.92); color: #eef2f7;
+      .wrap {
+        position: relative;
+        display: inline-flex; flex-direction: column; align-items: stretch;
+        width: max-content; max-width: 96vw;
+        --pill-bg: rgba(18, 20, 26, 0.92);
+        --panel-bg: rgba(18, 20, 26, 0.96);
+        --fg: #eef2f7;
+        --muted: #b8c0cc;
+        --log-text: #d7dde5;
+        --log-time: #8b949e;
+        --border: rgba(255,255,255,0.14);
+        --btn-bg: rgba(255,255,255,0.08);
+        --btn-fg: #ffffff;
+        --btn-border: rgba(255,255,255,0.2);
+        --btn-hover: rgba(255,255,255,0.16);
+        --shadow: 0 10px 30px rgba(0,0,0,0.45);
+        --pending-bg: rgba(210,153,34,0.12);
+        --pending-border: rgba(210,153,34,0.35);
+        --pending-title: #e3b341;
+        --tag-bg: rgba(255,255,255,0.1);
+        --tag-border: rgba(255,255,255,0.15);
         font: 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
-        box-shadow: 0 6px 20px rgba(0,0,0,0.35);
-        border: 1px solid rgba(255,255,255,0.12);
+      }
+      .wrap.theme-light {
+        --pill-bg: #ffffff;
+        --panel-bg: #ffffff;
+        --fg: #1b1f24;
+        --muted: #57606a;
+        --log-text: #24292f;
+        --log-time: #6e7781;
+        --border: #d0d7de;
+        --btn-bg: #f6f8fa;
+        --btn-fg: #1b1f24;
+        --btn-border: #d0d7de;
+        --btn-hover: #eef1f4;
+        --shadow: 0 10px 30px rgba(140,149,159,0.28);
+        --pending-bg: #fff8e5;
+        --pending-border: #e3c168;
+        --pending-title: #9a6700;
+        --tag-bg: #f6f8fa;
+        --tag-border: #d0d7de;
+      }
+      .pill {
+        box-sizing: border-box; width: 100%;
+        display: flex; align-items: center; gap: 6px;
+        padding: 6px 8px; border-radius: 999px;
+        background: var(--pill-bg); color: var(--fg);
+        box-shadow: var(--shadow);
+        border: 1px solid var(--border);
         backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-        user-select: none; white-space: nowrap; cursor: grab;
+        user-select: none; white-space: nowrap;
+        cursor: grab;
       }
       .pill.grabbing { cursor: grabbing; }
       .conn-dot {
-        width: 10px; height: 10px; border-radius: 50%;
-        flex: 0 0 auto; background: ${DISCONNECTED_COLOR};
+        width: 10px; height: 10px; min-width: 10px; padding: 0; margin: 0;
+        border: none; border-radius: 50%; flex: 0 0 auto;
+        background: ${DISCONNECTED_COLOR};
         box-shadow: 0 0 0 1px rgba(255,255,255,0.25) inset;
-        cursor: grab;
+        cursor: pointer;
       }
-      .pill.grabbing .conn-dot { cursor: grabbing; }
+      .conn-dot.pulsing { animation: dsh-pulse 1s ease-out infinite; }
+      @keyframes dsh-pulse {
+        0% { box-shadow: 0 0 0 0 rgba(56,139,253,0.75), 0 0 0 1px rgba(255,255,255,0.25) inset; }
+        70% { box-shadow: 0 0 0 6px rgba(56,139,253,0), 0 0 0 1px rgba(255,255,255,0.25) inset; }
+        100% { box-shadow: 0 0 0 0 rgba(56,139,253,0), 0 0 0 1px rgba(255,255,255,0.25) inset; }
+      }
       button {
-        cursor: pointer; border: 1px solid rgba(255,255,255,0.2);
-        border-radius: 999px; background: rgba(255,255,255,0.08);
-        color: #fff; padding: 4px 9px; font-size: 12px; line-height: 1.1;
+        cursor: pointer; border: 1px solid var(--btn-border);
+        border-radius: 999px; background: var(--btn-bg);
+        color: var(--btn-fg); padding: 4px 9px; font-size: 12px; line-height: 1.1;
+        font-family: inherit;
       }
-      button:hover { background: rgba(255,255,255,0.16); }
-      button.on { background: #1d6f42; border-color: #2ea043; }
+      button:hover { background: var(--btn-hover); }
+      button.on { background: #1d6f42; border-color: #2ea043; color: #fff; }
+      button.danger { background: #da3633; border-color: #f85149; color: #fff; font-weight: 600; }
+      button.danger:hover { background: #b62324; }
+      .icon-btn { padding: 4px 7px; }
       .expand { position: relative; padding: 4px 8px; }
       .badge {
         position: absolute; top: -6px; right: -6px; min-width: 14px; height: 14px;
@@ -105,79 +203,87 @@ export function createFloatingBar(
       .hidden { display: none !important; }
 
       .drawer {
-        position: absolute; width: 300px; display: none; box-sizing: border-box;
-        padding: 10px; border-radius: 12px; color: #eef2f7;
-        background: rgba(18, 20, 26, 0.96);
-        box-shadow: 0 10px 30px rgba(0,0,0,0.45);
-        border: 1px solid rgba(255,255,255,0.14);
+        position: absolute; left: 0; width: 100%; display: none;
+        box-sizing: border-box;
+        padding: 10px; border-radius: 12px; color: var(--fg);
+        background: var(--panel-bg);
+        box-shadow: var(--shadow);
+        border: 1px solid var(--border);
         backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
         font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
       }
       .drawer.up { bottom: calc(100% + 8px); }
       .drawer.down { top: calc(100% + 8px); }
-      .drawer.align-left { left: 0; }
-      .drawer.align-right { right: 0; }
 
       .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
       .head-main { min-width: 0; }
       .site { font-weight: 600; font-size: 12px; opacity: 0.95; }
-      .drawer-status { margin-top: 2px; font-size: 11px; color: #b8c0cc; word-break: break-word; }
+      .drawer-status { margin-top: 2px; font-size: 11px; color: var(--muted); word-break: break-word; }
       #clear { flex: 0 0 auto; padding: 2px 8px; font-size: 11px; }
 
       .pending {
         margin-top: 8px; padding: 8px; border-radius: 8px;
-        background: rgba(210,153,34,0.12); border: 1px solid rgba(210,153,34,0.35);
+        background: var(--pending-bg); border: 1px solid var(--pending-border);
       }
-      .pending-title { font-size: 11px; color: #e3b341; margin-bottom: 6px; }
-      .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+      .pending-title { font-size: 11px; color: var(--pending-title); margin-bottom: 6px; }
+      .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+      .pending-item { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; max-width: 100%; }
       .tag {
         padding: 1px 6px; border-radius: 6px; font-size: 11px;
-        background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.15);
+        background: var(--tag-bg); border: 1px solid var(--tag-border);
       }
+      .tag-purpose { font-size: 10px; color: var(--muted); max-width: 100%; word-break: break-word; }
       .pending-actions { display: flex; gap: 6px; }
-      .pending-actions .primary { background: #1d6f42; border-color: #2ea043; }
+      .pending-actions .primary { background: #1d6f42; border-color: #2ea043; color: #fff; }
 
       .logs { margin-top: 8px; max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
       .log-row { display: flex; align-items: baseline; gap: 6px; font-size: 11px; }
-      .log-time { color: #8b949e; flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+      .log-time { color: var(--log-time); flex: 0 0 auto; font-variant-numeric: tabular-nums; }
       .log-dot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto; margin-top: 4px; }
-      .log-text { color: #d7dde5; word-break: break-word; }
+      .log-text { color: var(--log-text); word-break: break-word; }
     </style>
-    <div class="pill" id="pill">
-      <span class="conn-dot" id="conn-dot" title="已连接 DSH / 未连接 DSH，按住可拖动"></span>
-      <button id="toggle-bridge">桥接: 开</button>
-      <button id="toggle-auto">请求</button>
-      <button id="inject">注入工具</button>
-      <button id="expand" class="expand">▴<span id="badge" class="badge hidden">0</span></button>
-    </div>
-    <div class="drawer" id="drawer">
-      <div class="drawer-head">
-        <div class="head-main">
-          <div class="site">DSH · ${siteName}</div>
-          <div class="drawer-status" id="drawer-status">空闲</div>
-        </div>
-        <button id="clear">清空</button>
+    <div class="wrap" id="wrap">
+      <div class="pill" id="pill">
+        <button class="conn-dot" id="conn-dot" title="未连接 DSH · 点击重连"></button>
+        <button id="inject">注入工具</button>
+        <button id="toggle-auto" title="权限模式：请求权限 / 完全权限">请求权限</button>
+        <button id="handoff" title="生成本会话的接力上下文，供新会话继续">跨会话接力</button>
+        <button id="interrupt" class="danger hidden" title="中止当前正在执行的工具调用">中断</button>
+        <button id="theme" class="icon-btn" title="当前暗色 · 点击切换亮色">☾</button>
+        <button id="expand" class="expand">▴<span id="badge" class="badge hidden">0</span></button>
       </div>
-      <div class="pending hidden" id="pending">
-        <div class="pending-title" id="pending-title">待执行 0 个工具</div>
-        <div class="tags" id="pending-tags"></div>
-        <div class="pending-actions">
-          <button id="approve" class="primary">执行</button>
-          <button id="dismiss">跳过</button>
+      <div class="drawer" id="drawer">
+        <div class="drawer-head">
+          <div class="head-main">
+            <div class="site">DSH · ${siteName}</div>
+            <div class="drawer-status" id="drawer-status">空闲</div>
+          </div>
+          <button id="clear">清空</button>
         </div>
+        <div class="pending hidden" id="pending">
+          <div class="pending-title" id="pending-title">待执行 0 个工具</div>
+          <div class="tags" id="pending-tags"></div>
+          <div class="pending-actions">
+            <button id="approve" class="primary">执行</button>
+            <button id="dismiss">跳过</button>
+          </div>
+        </div>
+        <div class="logs" id="logs"></div>
       </div>
-      <div class="logs" id="logs"></div>
     </div>
   `
 
   document.documentElement.appendChild(host)
 
   const q = <T extends HTMLElement>(id: string): T => shadow.getElementById(id) as T
+  const wrap = q<HTMLDivElement>('wrap')
   const pill = q<HTMLDivElement>('pill')
-  const connDot = q<HTMLSpanElement>('conn-dot')
-  const bridgeBtn = q<HTMLButtonElement>('toggle-bridge')
+  const connDot = q<HTMLButtonElement>('conn-dot')
   const autoBtn = q<HTMLButtonElement>('toggle-auto')
   const injectBtn = q<HTMLButtonElement>('inject')
+  const handoffBtn = q<HTMLButtonElement>('handoff')
+  const interruptBtn = q<HTMLButtonElement>('interrupt')
+  const themeBtn = q<HTMLButtonElement>('theme')
   const expandBtn = q<HTMLButtonElement>('expand')
   const badge = q<HTMLSpanElement>('badge')
   const drawer = q<HTMLDivElement>('drawer')
@@ -191,19 +297,30 @@ export function createFloatingBar(
   const logsEl = q<HTMLDivElement>('logs')
 
   const logs: LogEntry[] = []
-  let bridgeEnabled = true
   let autoApprove = false
   let drawerOpen = false
-  let pendingNames: readonly string[] = []
+  let pending: readonly PendingItem[] = []
   let currentLeft = MARGIN
   let currentTop = MARGIN
+  let pulseTimer: ReturnType<typeof setTimeout> | null = null
 
-  // Synchronise the default visual state with the (bridge-on, request-approval)
-  // defaults so the pill matches the initial logic in content/index.ts.
-  bridgeBtn.textContent = '桥接: 开'
-  bridgeBtn.classList.add('on')
-  autoBtn.textContent = '请求'
+  // Synchronise the default visual state with the (request-approval) default.
+  autoBtn.textContent = '请求权限'
   connDot.style.background = DISCONNECTED_COLOR
+
+  // ---------------------------------------------------------------------
+  // Theme (light / dark), persisted in chrome.storage.local
+  // ---------------------------------------------------------------------
+  let theme: FloatingBarTheme = 'dark'
+  const applyTheme = (next: FloatingBarTheme): void => {
+    theme = next
+    wrap.classList.toggle('theme-light', next === 'light')
+    themeBtn.textContent = next === 'light' ? '☀' : '☾'
+    themeBtn.title = next === 'light' ? '当前亮色 · 点击切换暗色' : '当前暗色 · 点击切换亮色'
+    themeBtn.setAttribute('aria-label', themeBtn.title)
+  }
+  applyTheme('dark')
+  loadStoredTheme((stored) => applyTheme(stored))
 
   // ---------------------------------------------------------------------
   // Status + logs
@@ -228,14 +345,63 @@ export function createFloatingBar(
     logsEl.scrollTop = 0
   }
 
+  const logsKey = (): string => LOGS_KEY_PREFIX + location.pathname
+
+  const persistLogs = (): void => {
+    try {
+      sessionStorage.setItem(logsKey(), JSON.stringify(logs))
+    } catch {
+      // sessionStorage unavailable (private mode / quota) — non-fatal
+    }
+  }
+
+  const loadLogs = (): void => {
+    try {
+      const raw = sessionStorage.getItem(logsKey())
+      if (!raw) return
+      const parsed = JSON.parse(raw) as unknown
+      if (!Array.isArray(parsed)) return
+      const validLevels: readonly BarStatusLevel[] = ['paused', 'idle', 'busy', 'warn', 'error']
+      const restored = parsed
+        .filter((entry): entry is LogEntry => {
+          if (typeof entry !== 'object' || entry === null) return false
+          const rec = entry as Record<string, unknown>
+          return (
+            typeof rec.time === 'string' &&
+            typeof rec.text === 'string' &&
+            typeof rec.level === 'string' &&
+            validLevels.includes(rec.level as BarStatusLevel)
+          )
+        })
+        .slice(0, MAX_LOGS)
+      logs.length = 0
+      logs.push(...restored)
+      renderLogs()
+    } catch {
+      // ignore malformed / unavailable storage
+    }
+  }
+
   const appendLog = (text: string, level: BarStatusLevel = 'idle'): void => {
     logs.unshift({ time: timeStamp(), text, level })
     if (logs.length > MAX_LOGS) logs.pop()
     renderLogs()
+    persistLogs()
+  }
+
+  const stopPulse = (): void => {
+    connDot.classList.remove('pulsing')
+    if (pulseTimer !== null) {
+      clearTimeout(pulseTimer)
+      pulseTimer = null
+    }
   }
 
   const setConnected = (connected: boolean): void => {
     connDot.style.background = connected ? CONNECTED_COLOR : DISCONNECTED_COLOR
+    connDot.title = connected ? '已连接 DSH · 点击重连' : '未连接 DSH · 点击重连'
+    connDot.setAttribute('aria-label', connDot.title)
+    if (connected) stopPulse()
   }
 
   const setStatus = (text: string, level: BarStatusLevel = 'idle', recordLog = true): void => {
@@ -262,8 +428,8 @@ export function createFloatingBar(
     const next = clamp(left, top)
     currentLeft = next.left
     currentTop = next.top
-    host.style.left = `${Math.round(next.left)}px`
-    host.style.top = `${Math.round(next.top)}px`
+    host.style.left = Math.round(next.left) + 'px'
+    host.style.top = Math.round(next.top) + 'px'
   }
 
   const persist = (): void => {
@@ -280,9 +446,6 @@ export function createFloatingBar(
     const belowHalf = rect.top + rect.height / 2 >= window.innerHeight / 2
     drawer.classList.toggle('up', belowHalf)
     drawer.classList.toggle('down', !belowHalf)
-    const leftHalf = rect.left + rect.width / 2 < window.innerWidth / 2
-    drawer.classList.toggle('align-left', leftHalf)
-    drawer.classList.toggle('align-right', !leftHalf)
   }
 
   const openDrawer = (open: boolean): void => {
@@ -302,8 +465,8 @@ export function createFloatingBar(
   const onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return
     const target = e.target as Element | null
-    // Buttons keep their own click behaviour; everything else (the connection
-    // dot and any blank pill area) is a drag surface.
+    // Buttons keep their own click behaviour; everything else (any blank pill
+    // area) is a drag surface.
     if (target?.closest('button')) return
     dragging = true
     dragMoved = false
@@ -351,8 +514,7 @@ export function createFloatingBar(
   pill.addEventListener('pointerup', onPointerUp)
   pill.addEventListener('pointercancel', onPointerUp)
 
-  // Keep the bar inside the viewport when the window is resized (e.g. a phone
-  // rotation could otherwise leave the persisted position out of bounds).
+  // Keep the bar inside the viewport when the window is resized.
   window.addEventListener('resize', () => {
     applyPosition(currentLeft, currentTop)
     positionDrawer()
@@ -361,27 +523,42 @@ export function createFloatingBar(
   // ---------------------------------------------------------------------
   // Buttons
   // ---------------------------------------------------------------------
-  bridgeBtn.addEventListener('click', () => {
-    bridgeEnabled = !bridgeEnabled
-    bridgeBtn.textContent = bridgeEnabled ? '桥接: 开' : '桥接: 关'
-    bridgeBtn.classList.toggle('on', bridgeEnabled)
-    callbacks.onToggleBridge(bridgeEnabled)
+  connDot.addEventListener('click', () => {
+    stopPulse()
+    connDot.classList.add('pulsing')
+    if (pulseTimer !== null) clearTimeout(pulseTimer)
+    pulseTimer = setTimeout(stopPulse, 4000)
+    callbacks.onReconnect()
   })
 
   autoBtn.addEventListener('click', () => {
     autoApprove = !autoApprove
-    autoBtn.textContent = autoApprove ? '自动' : '请求'
+    autoBtn.textContent = autoApprove ? '完全权限' : '请求权限'
+    autoBtn.title = autoApprove ? '权限模式：完全权限' : '权限模式：请求权限'
     autoBtn.classList.toggle('on', autoApprove)
     callbacks.onToggleAutoApprove(autoApprove)
   })
 
   injectBtn.addEventListener('click', () => callbacks.onInjectTools())
+  handoffBtn.addEventListener('click', () => callbacks.onHandoff())
+  interruptBtn.addEventListener('click', () => callbacks.onInterrupt())
+
+  themeBtn.addEventListener('click', () => {
+    const next: FloatingBarTheme = theme === 'light' ? 'dark' : 'light'
+    applyTheme(next)
+    persistTheme(next)
+  })
 
   expandBtn.addEventListener('click', () => openDrawer(!drawerOpen))
 
   clearBtn.addEventListener('click', () => {
     logs.length = 0
     renderLogs()
+    try {
+      sessionStorage.removeItem(logsKey())
+    } catch {
+      // ignore
+    }
   })
 
   approveBtn.addEventListener('click', () => {
@@ -395,30 +572,46 @@ export function createFloatingBar(
   })
 
   // ---------------------------------------------------------------------
+  // Dynamic interrupt button
+  // ---------------------------------------------------------------------
+  const setExecuting = (executing: boolean): void => {
+    interruptBtn.classList.toggle('hidden', !executing)
+  }
+
+  // ---------------------------------------------------------------------
   // Pending approval
   // ---------------------------------------------------------------------
   const renderPending = (): void => {
     pendingTags.replaceChildren()
-    for (const name of pendingNames) {
+    for (const item of pending) {
+      const wrapItem = document.createElement('div')
+      wrapItem.className = 'pending-item'
       const tag = document.createElement('span')
       tag.className = 'tag'
-      tag.textContent = name
-      pendingTags.append(tag)
+      tag.textContent = item.name
+      wrapItem.append(tag)
+      if (item.purpose && item.purpose.trim()) {
+        const purpose = document.createElement('span')
+        purpose.className = 'tag-purpose'
+        purpose.textContent = item.purpose
+        wrapItem.append(purpose)
+      }
+      pendingTags.append(wrapItem)
     }
-    pendingTitle.textContent = `待执行 ${pendingNames.length} 个工具`
+    pendingTitle.textContent = '待执行 ' + pending.length + ' 个工具'
   }
 
-  const showPendingApproval = (toolNames: readonly string[]): void => {
-    pendingNames = [...toolNames]
+  const showPendingApproval = (items: readonly PendingItem[]): void => {
+    pending = items.map((item) => ({ name: item.name, purpose: item.purpose }))
     renderPending()
     pendingEl.classList.remove('hidden')
-    badge.textContent = String(pendingNames.length)
+    badge.textContent = String(pending.length)
     badge.classList.remove('hidden')
     openDrawer(true)
   }
 
   function hidePendingApproval(): void {
-    pendingNames = []
+    pending = []
     pendingEl.classList.add('hidden')
     badge.classList.add('hidden')
     if (drawerOpen) openDrawer(false)
@@ -451,12 +644,14 @@ export function createFloatingBar(
     applyPosition(window.innerWidth - w - 16, window.innerHeight - h - 16)
   }
 
+  loadLogs()
   setStatus('空闲', 'idle', false)
 
   return {
     setStatus,
     appendLog,
     setConnected,
+    setExecuting,
     showPendingApproval,
     hidePendingApproval,
   }

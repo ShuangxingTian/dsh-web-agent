@@ -21,6 +21,10 @@ import { TabPool } from './tab-pool.js'
 import {
   attachToolBridge,
   type DshAgent,
+  type DshApprovalService,
+  type DshSandboxPolicyService,
+  type DshSkillsService,
+  type DshSystemPromptService,
   type DshToolRegistration,
   type DshToolsService,
 } from './tool-bridge.js'
@@ -186,6 +190,10 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         maxResultChars: config.maxResultChars,
         getAgent: () => resolveAgentFromContext(ctx),
         subagents: ctx.subagents as { waitForTreeWork?(agent: DshAgent): Promise<boolean> } | undefined,
+        skills: ctx.get?.('skills') as DshSkillsService | undefined,
+        sandboxPolicy: ctx.get?.('sandboxPolicy') as DshSandboxPolicyService | undefined,
+        approval: ctx.get?.('approval') as DshApprovalService | undefined,
+        systemPrompt: ctx.get?.('systemPrompt') as DshSystemPromptService | undefined,
       })
     : () => undefined
 

@@ -24,6 +24,8 @@
           - user_terminal_*
           - job_*
           - dsh_delegate
+          - dsh_get_skill
+          - run_code
           - skill*
           - load_skill*
           - lsp*

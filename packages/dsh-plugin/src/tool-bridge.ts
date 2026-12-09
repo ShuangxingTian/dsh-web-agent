@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
   ExposedToolSchema,
+  RuntimeContextInfo,
+  SkillCatalogEntry,
   ToolAbortParams,
   ToolCallParams,
   ToolCallResult,
@@ -39,6 +41,7 @@ export interface DshAgent {
   readonly status?: 'idle' | 'running'
   readonly session?: {
     readonly seq?: number
+    readonly header?: { readonly cwd?: string }
     snapshotEvents?(): readonly DshSessionEventLike[]
   }
   readonly ctx?: {
@@ -86,6 +89,8 @@ export interface DshToolsService {
   /** Real DSH model-facing schema projection. */
   schemas?(scope?: unknown): readonly DshToolDefinition[]
   getAll?(): readonly DshToolDefinition[]
+  /** Presentation-agnostic lookup (used to probe for the PTC transport). */
+  get?(name: string, scope?: unknown): DshToolDefinition | undefined
   execute(input: {
     readonly calls: readonly {
       readonly type: 'tool-call'
@@ -100,6 +105,60 @@ export interface DshToolsService {
   }>
 }
 
+/** Provider-specific base for a skill's relative resources. */
+export interface DshSkillResourceBase {
+  readonly kind: 'directory' | 'url' | 'opaque'
+  readonly path?: string
+  readonly url?: string
+  readonly description?: string
+}
+
+/** Invocation-neutral skill summary from `ctx.skills.list()`. */
+export interface DshSkillSummary {
+  readonly name: string
+  readonly description: string
+  readonly whenToUse?: string
+  readonly resourceBase?: DshSkillResourceBase
+}
+
+/** Full skill definition from `ctx.skills.get()`. */
+export interface DshSkillDefinition extends DshSkillSummary {
+  readonly content: string
+  readonly path?: string
+  readonly provider?: string
+}
+
+export interface DshSkillLookupOptions {
+  readonly cwd?: string
+  readonly signal?: AbortSignal
+  readonly scope?: unknown
+}
+
+export interface DshSkillsService {
+  list(options?: DshSkillLookupOptions): Promise<readonly DshSkillSummary[]>
+  get(name: string, options?: DshSkillLookupOptions): Promise<DshSkillDefinition | undefined>
+}
+
+export interface DshSandboxExecutionPolicy {
+  readonly mode?: string
+  readonly workspaceRoot?: string
+}
+
+export interface DshSandboxPolicyService {
+  resolve(request?: { session?: unknown; mode?: string }): DshSandboxExecutionPolicy
+}
+
+export interface DshApprovalService {
+  readonly config?: { readonly policy?: string }
+  overrideOf?(session: unknown): string | undefined
+}
+
+export interface DshSystemPromptService {
+  assemble(context?: { agent?: unknown; scope?: unknown; signal?: AbortSignal }): Promise<{
+    tools: readonly { readonly name: string }[]
+  }>
+}
+
 export interface ToolBridgeOptions {
   readonly allowTools?: readonly string[]
   readonly denyTools?: readonly string[]
@@ -111,9 +170,19 @@ export interface ToolBridgeOptions {
   readonly subagents?: DshSubagentTreeWaiter
   /** Expose the synchronous `dsh_delegate` main-agent delegation tool to web AI sessions (default: true). */
   readonly enableMainAgentDelegate?: boolean
+  /** Live DSH skill registry (`ctx.skills`), used for the catalog and `dsh_get_skill`. */
+  readonly skills?: DshSkillsService
+  /** Live sandbox policy service (`ctx.sandboxPolicy`). */
+  readonly sandboxPolicy?: DshSandboxPolicyService
+  /** Live approval service (`ctx.approval`). */
+  readonly approval?: DshApprovalService
+  /** Live system-prompt service (`ctx.systemPrompt`), used to detect the presentation mode. */
+  readonly systemPrompt?: DshSystemPromptService
 }
 
 export const DSH_DELEGATE_TOOL_NAME = 'dsh_delegate'
+export const DSH_GET_SKILL_TOOL_NAME = 'dsh_get_skill'
+export const RUN_CODE_TOOL_NAME = 'run_code'
 
 const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
   name: DSH_DELEGATE_TOOL_NAME,
@@ -132,6 +201,22 @@ const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
       },
     },
     required: ['task'],
+  },
+}
+
+const DSH_GET_SKILL_SCHEMA: ExposedToolSchema = {
+  name: DSH_GET_SKILL_TOOL_NAME,
+  description:
+    'Load a DSH skill by name: returns its SKILL.md body, absolute path, resource base, and (for directory skills) a shallow list of references/examples so you can read them with run_code.',
+  parameters: {
+    type: 'object',
+    properties: {
+      name: {
+        type: 'string',
+        description: 'Exact kebab-case skill name from the DSH skills catalog.',
+      },
+    },
+    required: ['name'],
   },
 }
 
@@ -156,7 +241,7 @@ export const DEFAULT_READONLY_ALLOW_TOOLS: readonly string[] = [
 ]
 
 /**
- * Full workspace allowlist (read + write + terminal + skill/lsp/mcp).
+ * Full workspace allowlist (read + write + terminal + skill/lsp/mcp + PTC).
  * Direct subagent spawning is omitted in favor of `dsh_delegate` so results
  * return to the web AI through the DSH main model.
  * Supports trailing-`*` prefix patterns.
@@ -179,6 +264,8 @@ export const DEFAULT_WORKSPACE_ALLOW_TOOLS: readonly string[] = [
   'job_*',
   // skill / delegation / other plugins
   'dsh_delegate',
+  'dsh_get_skill',
+  'run_code',
   'skill*',
   'load_skill*',
   'lsp*',
@@ -204,6 +291,29 @@ function listRegisteredTools(
     }
   }
   throw new Error('Unsupported ctx.tools listing API: expected definitions, schemas, or getAll')
+}
+
+function toExposed(tool: DshToolDefinition): ExposedToolSchema {
+  return { name: tool.name, description: tool.description, parameters: tool.parameters }
+}
+
+function dedupeByName(tools: readonly ExposedToolSchema[]): ExposedToolSchema[] {
+  const seen = new Set<string>()
+  const out: ExposedToolSchema[] = []
+  for (const tool of tools) {
+    if (seen.has(tool.name)) continue
+    seen.add(tool.name)
+    out.push(tool)
+  }
+  return out
+}
+
+function serializeResourceBase(base: DshSkillResourceBase | undefined): string | undefined {
+  if (base === undefined) return undefined
+  if (base.kind === 'directory') return base.path ? 'directory: ' + base.path : 'directory'
+  if (base.kind === 'url') return base.url ? 'url: ' + base.url : 'url'
+  if (base.kind === 'opaque') return base.description ? 'opaque: ' + base.description : 'opaque'
+  return String((base as { kind?: unknown }).kind ?? 'unknown')
 }
 
 function flattenContent(blocks: readonly DshContentBlock[]): string {
@@ -361,6 +471,36 @@ interface ActiveCall {
   readonly clientId: string
 }
 
+interface ContextSnapshot {
+  readonly runtimeContext: RuntimeContextInfo
+  readonly skills: readonly SkillCatalogEntry[]
+  readonly presentationMode: 'native' | 'ptc' | 'both'
+  readonly fingerprint: string
+}
+
+async function listSkillDirectory(root: string): Promise<string> {
+  const lines: string[] = []
+  const walk = async (rel: string, depth: number): Promise<void> => {
+    if (lines.length > 80) return
+    let entries
+    try {
+      entries = await readdir(rel ? join(root, rel) : root, { withFileTypes: true })
+    } catch {
+      return
+    }
+    const sorted = entries.slice().sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const entry of sorted) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+      const path = rel ? rel + '/' + entry.name : entry.name
+      lines.push(depth === 0 ? path : '  ' + path)
+      if (entry.isDirectory() && depth < 1) await walk(path, depth + 1)
+      if (lines.length > 80) return
+    }
+  }
+  await walk('', 0)
+  return lines.join('\n')
+}
+
 export function attachToolBridge(
   gateway: LocalWsGateway,
   tools: DshToolsService,
@@ -373,6 +513,8 @@ export function attachToolBridge(
   const enableDelegate = options.enableMainAgentDelegate !== false && Boolean(options.getAgent)
   const activeCalls = new Map<string, ActiveCall>()
   const createdFiles = new Set<string>()
+  // Last runtime+skills snapshot already synced to each client (for contextUpdate diffs).
+  const snapshots = new Map<string, ContextSnapshot>()
 
   const isDenied = (name: string): boolean =>
     denyPatterns.some((pattern) => matchesPattern(name, pattern))
@@ -384,29 +526,201 @@ export function attachToolBridge(
   }
 
   const isDelegateEnabled = (): boolean => enableDelegate && isAllowed(DSH_DELEGATE_TOOL_NAME)
+  // dsh_get_skill is bridge-provided like dsh_delegate: allowed whenever the
+  // skill service is present, while an explicit deny still wins.
+  const isGetSkillEnabled = (): boolean =>
+    Boolean(options.skills) && !isDenied(DSH_GET_SKILL_TOOL_NAME)
+
+  const detectPresentationMode = async (
+    agent: DshAgent | undefined,
+  ): Promise<'native' | 'ptc' | 'both'> => {
+    try {
+      if (options.systemPrompt?.assemble) {
+        const assembly = await options.systemPrompt.assemble({ agent, scope: agent })
+        const names = assembly.tools.map((tool) => tool.name)
+        if (names.includes(RUN_CODE_TOOL_NAME)) {
+          return names.length === 1 ? 'ptc' : 'both'
+        }
+        return 'native'
+      }
+    } catch {
+      // fall through to the listing probe
+    }
+    try {
+      const defs = listRegisteredTools(tools, agent)
+      return defs.some((def) => def.name === RUN_CODE_TOOL_NAME) ? 'ptc' : 'native'
+    } catch {
+      return 'native'
+    }
+  }
+
+  const collectSnapshot = async (agent: DshAgent | undefined): Promise<ContextSnapshot> => {
+    const cwd = agent?.session?.header?.cwd
+    let sandboxMode: string | undefined
+    try {
+      sandboxMode = options.sandboxPolicy?.resolve({ session: agent?.session })?.mode
+    } catch {
+      sandboxMode = undefined
+    }
+    let approvalPolicy: string | undefined
+    try {
+      approvalPolicy = options.approval?.overrideOf?.(agent?.session)
+        ?? options.approval?.config?.policy
+        ?? 'ask'
+    } catch {
+      approvalPolicy = 'ask'
+    }
+    const presentationMode = await detectPresentationMode(agent)
+    let skills: SkillCatalogEntry[] = []
+    try {
+      const listed = await options.skills?.list({ cwd, scope: agent })
+      skills = (listed ?? []).map((skill) => {
+        const resourceBase = serializeResourceBase(skill.resourceBase)
+        return {
+          name: skill.name,
+          description: skill.description,
+          ...(skill.whenToUse === undefined ? {} : { whenToUse: skill.whenToUse }),
+          ...(resourceBase === undefined ? {} : { resourceBase }),
+        }
+      })
+      skills.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    } catch {
+      skills = []
+    }
+    const runtimeContext: RuntimeContextInfo = {
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(sandboxMode === undefined ? {} : { sandboxMode }),
+      ...(approvalPolicy === undefined ? {} : { approvalPolicy }),
+      presentationMode,
+    }
+    const fingerprint = JSON.stringify({
+      runtimeContext,
+      skills: skills.map((skill) => [skill.name, skill.description]),
+    })
+    return { runtimeContext, skills, presentationMode, fingerprint }
+  }
+
+  const describeContextDiff = (
+    prev: ContextSnapshot,
+    next: ContextSnapshot,
+  ): string | undefined => {
+    const lines: string[] = []
+    const p = prev.runtimeContext
+    const n = next.runtimeContext
+    if (p.cwd !== n.cwd) lines.push('cwd: ' + String(p.cwd ?? '(none)') + ' -> ' + String(n.cwd ?? '(none)'))
+    if (p.sandboxMode !== n.sandboxMode) lines.push('sandboxMode: ' + String(p.sandboxMode ?? '-') + ' -> ' + String(n.sandboxMode ?? '-'))
+    if (p.approvalPolicy !== n.approvalPolicy) lines.push('approvalPolicy: ' + String(p.approvalPolicy ?? '-') + ' -> ' + String(n.approvalPolicy ?? '-'))
+    if (p.presentationMode !== n.presentationMode) lines.push('presentationMode: ' + String(p.presentationMode ?? '-') + ' -> ' + String(n.presentationMode ?? '-'))
+    const prevNames = new Set(prev.skills.map((skill) => skill.name))
+    const nextNames = new Set(next.skills.map((skill) => skill.name))
+    const added = [...nextNames].filter((name) => !prevNames.has(name))
+    const removed = [...prevNames].filter((name) => !nextNames.has(name))
+    if (added.length > 0) lines.push('skills added: ' + added.join(', '))
+    if (removed.length > 0) lines.push('skills removed: ' + removed.join(', '))
+    if (lines.length === 0) return undefined
+    return 'DSH 上下文已更新：' + lines.join('；')
+  }
+
+  const computeContextUpdate = async (
+    clientId: string,
+    agent: DshAgent | undefined,
+  ): Promise<string | undefined> => {
+    const current = await collectSnapshot(agent)
+    const previous = snapshots.get(clientId)
+    if (previous === undefined) {
+      snapshots.set(clientId, current)
+      return undefined
+    }
+    const diff = describeContextDiff(previous, current)
+    snapshots.set(clientId, current)
+    return diff
+  }
+
+  const executeGetSkill = async (
+    agent: DshAgent,
+    args: Record<string, unknown> | undefined,
+    signal: AbortSignal,
+  ): Promise<{ text: string; isError: boolean }> => {
+    const rawName = typeof args?.name === 'string' ? args.name.trim() : ''
+    if (!rawName) {
+      return { text: 'dsh_get_skill requires a non-empty string "name" argument.', isError: true }
+    }
+    if (!options.skills) {
+      return { text: 'SKILL_SERVICE_UNAVAILABLE: no DSH skills service is mounted.', isError: true }
+    }
+    const lookup: DshSkillLookupOptions = {
+      cwd: agent.session?.header?.cwd,
+      signal,
+      scope: agent,
+    }
+    let definition: DshSkillDefinition | undefined
+    try {
+      definition = await options.skills.get(rawName, lookup)
+    } catch (err) {
+      return { text: '读取 skill 失败：' + (err instanceof Error ? err.message : String(err)), isError: true }
+    }
+    if (!definition) {
+      let available = ''
+      try {
+        const listed = await options.skills.list(lookup)
+        available = listed.map((skill) => skill.name).join(', ')
+      } catch {
+        available = ''
+      }
+      return {
+        text: '未知 skill "' + rawName + '"。可用 skills：' + (available || '(无)'),
+        isError: true,
+      }
+    }
+    const parts: string[] = []
+    parts.push('# Skill: ' + definition.name)
+    parts.push('')
+    if (definition.provider) parts.push('provider: ' + definition.provider)
+    if (definition.path) parts.push('path: ' + definition.path)
+    parts.push('resourceBase: ' + (serializeResourceBase(definition.resourceBase) ?? '-'))
+    if (definition.whenToUse) parts.push('whenToUse: ' + definition.whenToUse)
+    parts.push('')
+    parts.push(definition.content)
+    if (definition.resourceBase?.kind === 'directory' && definition.resourceBase.path) {
+      try {
+        const listing = await listSkillDirectory(definition.resourceBase.path)
+        if (listing) {
+          parts.push('')
+          parts.push('## References / 示例文件（可用 run_code 读取）')
+          parts.push(listing)
+        }
+      } catch {
+        // listing is best-effort
+      }
+    }
+    return { text: parts.join('\n'), isError: false }
+  }
 
   const finalizeResult = async (
     callId: string,
     rawText: string,
     isError: boolean,
+    contextUpdate?: string,
   ): Promise<ToolCallResult> => {
+    const withContext = contextUpdate === undefined ? {} : { contextUpdate }
     if (rawText.length <= maxResultChars) {
       return {
         callId,
         content: rawText,
         isError,
+        ...withContext,
       }
     }
 
     await mkdir(spillDir, { recursive: true, mode: 0o700 })
     const safeId = callId.replace(/[^a-zA-Z0-9_-]/g, '_')
-    const spillPath = join(spillDir, `${safeId}.txt`)
+    const spillPath = join(spillDir, safeId + '.txt')
     await writeFile(spillPath, rawText, { encoding: 'utf8', mode: 0o700 })
     createdFiles.add(spillPath)
 
     const head = rawText.slice(0, maxResultChars)
     const content =
-      `${head}\n\n[Output truncated at ${maxResultChars} chars; full ${rawText.length} chars saved to ${spillPath}]`
+      head + '\n\n[Output truncated at ' + maxResultChars + ' chars; full ' + rawText.length + ' chars saved to ' + spillPath + ']'
 
     return {
       callId,
@@ -414,24 +728,43 @@ export function attachToolBridge(
       isError,
       truncated: true,
       spillPath,
+      ...withContext,
     }
   }
 
   const unregList = gateway.handle<ToolsListParams, ToolsListResult>(
     'tools.list',
-    () => {
+    async (_params, clientId) => {
       const agent = options.getAgent?.()
-      const exposed: ExposedToolSchema[] = listRegisteredTools(tools, agent)
+      const snapshot = await collectSnapshot(agent)
+      snapshots.set(clientId, snapshot)
+
+      const nativeExposed = listRegisteredTools(tools, agent)
         .filter((tool) => isAllowed(tool.name))
-        .map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters,
-        }))
-      if (isDelegateEnabled() && !exposed.some((t) => t.name === DSH_DELEGATE_TOOL_NAME)) {
-        exposed.push(DSH_DELEGATE_SCHEMA)
+        .map(toExposed)
+
+      const toolsOut: ExposedToolSchema[] = []
+      let ptcTools: ExposedToolSchema[] | undefined
+      if (snapshot.presentationMode === 'ptc') {
+        // Only directly-callable transports at the top level; native tools move
+        // into ptcTools for use inside a run_code program.
+        const runCode = nativeExposed.find((tool) => tool.name === RUN_CODE_TOOL_NAME)
+        if (runCode) toolsOut.push(runCode)
+        ptcTools = nativeExposed.filter((tool) => tool.name !== RUN_CODE_TOOL_NAME)
+        if (isGetSkillEnabled()) toolsOut.push(DSH_GET_SKILL_SCHEMA)
+        if (isDelegateEnabled()) toolsOut.push(DSH_DELEGATE_SCHEMA)
+      } else {
+        toolsOut.push(...nativeExposed)
+        if (isGetSkillEnabled()) toolsOut.push(DSH_GET_SKILL_SCHEMA)
+        if (isDelegateEnabled()) toolsOut.push(DSH_DELEGATE_SCHEMA)
       }
-      return { tools: exposed }
+
+      return {
+        tools: dedupeByName(toolsOut),
+        runtimeContext: snapshot.runtimeContext,
+        ...(snapshot.skills.length === 0 ? {} : { skills: snapshot.skills }),
+        ...(ptcTools && ptcTools.length > 0 ? { ptcTools } : {}),
+      }
     },
   )
 
@@ -439,10 +772,11 @@ export function attachToolBridge(
     'tools.call',
     async (params, clientId) => {
       const isDelegateCall = params.name === DSH_DELEGATE_TOOL_NAME && isDelegateEnabled()
-      if (!isDelegateCall && !isAllowed(params.name)) {
+      const isGetSkillCall = params.name === DSH_GET_SKILL_TOOL_NAME && isGetSkillEnabled()
+      if (!isDelegateCall && !isGetSkillCall && !isAllowed(params.name)) {
         return {
           callId: params.callId,
-          content: `Tool "${params.name}" is not permitted for web AI sessions.`,
+          content: 'Tool "' + params.name + '" is not permitted for web AI sessions.',
           isError: true,
         }
       }
@@ -460,6 +794,12 @@ export function attachToolBridge(
       activeCalls.set(params.callId, { controller, clientId })
 
       try {
+        if (isGetSkillCall) {
+          const fetched = await executeGetSkill(agent, params.args, controller.signal)
+          const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+          return await finalizeResult(params.callId, fetched.text, fetched.isError, update)
+        }
+
         if (isDelegateCall) {
           const delegated = await executeMainAgentDelegation(
             agent,
@@ -467,7 +807,8 @@ export function attachToolBridge(
             params.args,
             controller.signal,
           )
-          return await finalizeResult(params.callId, delegated.text, delegated.isError)
+          const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+          return await finalizeResult(params.callId, delegated.text, delegated.isError, update)
         }
 
         const batch = await tools.execute({
@@ -498,7 +839,8 @@ export function attachToolBridge(
         }
         const rawText = flattenContent(inner.content)
         const isError = Boolean(inner.isError)
-        return await finalizeResult(params.callId, rawText, isError)
+        const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+        return await finalizeResult(params.callId, rawText, isError, update)
       } catch (err) {
         return {
           callId: params.callId,
@@ -528,6 +870,7 @@ export function attachToolBridge(
       entry.controller.abort(new Error('Client disconnected'))
       activeCalls.delete(callId)
     }
+    snapshots.delete(clientId)
   })
 
   return () => {
@@ -539,6 +882,7 @@ export function attachToolBridge(
       entry.controller.abort(new Error('Tool bridge disposed'))
     }
     activeCalls.clear()
+    snapshots.clear()
     // Remove spill files produced during this session.
     for (const file of createdFiles) {
       void unlink(file).catch(() => undefined)

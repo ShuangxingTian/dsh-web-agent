@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import WebSocket from 'ws'
 import { apply } from '../dist/index.js'
+import { DEFAULT_WORKSPACE_ALLOW_TOOLS } from '../dist/tool-bridge.js'
 
 // Track every client socket so a test that forgot to close (or a rejected
 // handshake) cannot keep the runner alive after all tests finish.
@@ -54,9 +55,14 @@ function createHarness(config = {}, tools = makeMockTools([
   { name: 'grep', description: 'Search text', parameters: { type: 'object', properties: {} } },
   { name: 'write', description: 'Write a file', parameters: { type: 'object', properties: {} } },
   { name: 'terminal_send', description: 'Type into a terminal', parameters: { type: 'object', properties: {} } },
-])) {
+]), services = {}) {
   let cleanupEffect = null
   let registeredProvider = null
+  const defaultAgent = services.agent ?? {
+    id: 'agent-1',
+    status: 'idle',
+    session: { header: { cwd: 'D:/proj' } },
+  }
   const service = apply(
     {
       tools,
@@ -69,9 +75,10 @@ function createHarness(config = {}, tools = makeMockTools([
         },
       },
       agents: {
-        currentInitiator: () => ({ id: 'agent-1' }),
-        list: () => [{ id: 'agent-1' }],
+        currentInitiator: () => defaultAgent,
+        list: () => [defaultAgent],
       },
+      get: (name) => services[name],
       effect: (cb) => {
         cleanupEffect = cb()
       },
@@ -460,6 +467,139 @@ test('mintHandshakeToken issues a fresh token for a second pairing on the same g
     const second = await connectMockExtension(url, token2, { clientId: 'pair-2' })
     assert.ok(second.sessionToken)
     second.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 8. Workspace allowlist carries the PTC + skill bridge tools
+// ---------------------------------------------------------------------------
+test('workspace allowlist includes run_code and dsh_get_skill', () => {
+  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('run_code'), 'run_code must be in the workspace allowlist')
+  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('dsh_get_skill'), 'dsh_get_skill must be in the workspace allowlist')
+})
+
+// ---------------------------------------------------------------------------
+// 9. dsh_get_skill loads a skill body, path and resource base
+// ---------------------------------------------------------------------------
+test('dsh_get_skill returns skill body, path and unknown-name error', async () => {
+  const skills = {
+    list: async () => [{ name: 'rtl-code', description: 'RTL coding' }],
+    get: async (name) => name === 'rtl-code'
+      ? {
+          name: 'rtl-code',
+          description: 'RTL coding',
+          content: '# RTL\nDo RTL things',
+          path: 'C:/skills/rtl-code',
+          provider: 'fs',
+          resourceBase: { kind: 'directory', path: 'C:/definitely-not-a-real-dir' },
+        }
+      : undefined,
+  }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools, { skills })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-skill' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    assert.ok(listed.tools.some((t) => t.name === 'dsh_get_skill'), 'dsh_get_skill should be listed')
+    assert.ok(Array.isArray(listed.skills) && listed.skills.some((s) => s.name === 'rtl-code'))
+
+    const res = await ext.sendReq('tools.call', {
+      callId: 'c-skill',
+      name: 'dsh_get_skill',
+      args: { name: 'rtl-code' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(res.isError, false)
+    assert.ok(res.content.includes('# Skill: rtl-code'), res.content)
+    assert.ok(res.content.includes('path: C:/skills/rtl-code'), res.content)
+    assert.ok(res.content.includes('Do RTL things'), res.content)
+
+    const unknown = await ext.sendReq('tools.call', {
+      callId: 'c-skill-2',
+      name: 'dsh_get_skill',
+      args: { name: 'nope' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(unknown.isError, true)
+    assert.ok(unknown.content.includes('未知 skill'), unknown.content)
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 10. PTC mode splits directly-callable tools from ptcTools
+// ---------------------------------------------------------------------------
+test('PTC mode exposes run_code at top level and native tools in ptcTools', async () => {
+  const tools = makeMockTools([
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+    { name: 'write', description: 'Write', parameters: { type: 'object', properties: {} } },
+    { name: 'run_code', description: 'Run code', parameters: { type: 'object', properties: {} } },
+  ])
+  const systemPrompt = { assemble: async () => ({ tools: [{ name: 'run_code' }] }) }
+  const sandboxPolicy = { resolve: () => ({ mode: 'workspace-write', workspaceRoot: 'D:/proj' }) }
+  const approval = { config: { policy: 'ask' }, overrideOf: () => undefined }
+  const skills = { list: async () => [], get: async () => undefined }
+  const harness = createHarness(
+    { allowTools: ['read', 'write', 'run_code', 'dsh_delegate'] },
+    tools,
+    { systemPrompt, sandboxPolicy, approval, skills },
+  )
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-ptc' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+
+    const topNames = listed.tools.map((t) => t.name).sort()
+    assert.deepEqual(topNames, ['dsh_delegate', 'dsh_get_skill', 'run_code'], 'ptc top level should only expose run_code + bridge tools')
+    const ptcNames = (listed.ptcTools ?? []).map((t) => t.name).sort()
+    assert.deepEqual(ptcNames, ['read', 'write'], 'native tools should move into ptcTools')
+
+    assert.equal(listed.runtimeContext.presentationMode, 'ptc')
+    assert.equal(listed.runtimeContext.sandboxMode, 'workspace-write')
+    assert.equal(listed.runtimeContext.approvalPolicy, 'ask')
+    assert.equal(listed.runtimeContext.cwd, 'D:/proj')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 11. contextUpdate diffing: only changes are reported
+// ---------------------------------------------------------------------------
+test('tools.call emits contextUpdate only when runtime context or skills change', async () => {
+  let currentSkills = [{ name: 'alpha', description: 'A' }]
+  const skills = { list: async () => currentSkills, get: async () => undefined }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools, { skills })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-ctx' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+
+    const first = await ext.sendReq('tools.call', { callId: 'c1', name: 'read', args: { path: 'x' }, siteId: 'gemini', tabId: 42 })
+    assert.equal(first.contextUpdate, undefined, 'no change -> no contextUpdate')
+
+    currentSkills = [{ name: 'alpha', description: 'A' }, { name: 'beta', description: 'B' }]
+    const second = await ext.sendReq('tools.call', { callId: 'c2', name: 'read', args: { path: 'x' }, siteId: 'gemini', tabId: 42 })
+    assert.ok(typeof second.contextUpdate === 'string' && second.contextUpdate.includes('skills added: beta'), String(second.contextUpdate))
+
+    const third = await ext.sendReq('tools.call', { callId: 'c3', name: 'read', args: { path: 'x' }, siteId: 'gemini', tabId: 42 })
+    assert.equal(third.contextUpdate, undefined, 'stable after sync -> no contextUpdate')
+    ext.close()
   } finally {
     await harness.cleanup()
   }

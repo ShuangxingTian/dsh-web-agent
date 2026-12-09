@@ -145,8 +145,32 @@ export interface ToolsListParams {
   readonly tabId: number
 }
 
+/** Live DSH runtime facts surfaced alongside the tool catalog. */
+export interface RuntimeContextInfo {
+  readonly cwd?: string
+  readonly sandboxMode?: string
+  readonly approvalPolicy?: string
+  readonly presentationMode?: 'native' | 'ptc' | 'both'
+}
+
+/** One skill in the live DSH skill catalog (summaries only; bodies via dsh_get_skill). */
+export interface SkillCatalogEntry {
+  readonly name: string
+  readonly description: string
+  readonly whenToUse?: string
+  /** Serialized resource base, e.g. "directory: D:/path" or "url: https://...". */
+  readonly resourceBase?: string
+}
+
 export interface ToolsListResult {
+  /** Tools the web AI may call directly at the top level. */
   readonly tools: readonly ExposedToolSchema[]
+  /** Live runtime context (cwd / sandbox / approval / presentation). */
+  readonly runtimeContext?: RuntimeContextInfo
+  /** Live skill catalog summaries. */
+  readonly skills?: readonly SkillCatalogEntry[]
+  /** Under PTC mode: native tools callable from inside a run_code program. */
+  readonly ptcTools?: readonly ExposedToolSchema[]
 }
 
 export interface ToolCallParams {
@@ -163,6 +187,8 @@ export interface ToolCallResult {
   readonly isError: boolean
   readonly truncated?: boolean
   readonly spillPath?: string
+  /** Present only when the live runtime context / skill list changed since the last sync. */
+  readonly contextUpdate?: string
 }
 
 export interface ToolAbortParams {

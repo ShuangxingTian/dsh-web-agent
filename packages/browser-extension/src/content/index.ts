@@ -8,7 +8,7 @@ import type {
 } from '@dsh-web-agent/protocol'
 import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/index.js'
 import { createFloatingBar } from './floating-bar.js'
-import { buildInitToolsPrompt } from './prompt-builder.js'
+import { buildHandoffPrompt, buildToolsSystemPrompt } from './prompt-builder.js'
 import {
   formatToolResultsForWeb,
   parseToolCallsFromText,
@@ -22,6 +22,51 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+const SUMMARY_KEYS = [
+  'path',
+  'file_path',
+  'command',
+  'cmd',
+  'task',
+  'query',
+  'pattern',
+  'url',
+  'title',
+  'name',
+  'text',
+  'message',
+  'description',
+  'glob',
+  'id',
+] as const
+
+/** Collapse whitespace and truncate to `max` characters with an ellipsis. */
+function truncateText(value: unknown, max: number): string {
+  const text = String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > max ? text.slice(0, max) + '…' : text
+}
+
+/** A short human summary for a tool call: purpose first, else a key argument. */
+function summarizeCall(call: ParsedWebToolCall): string {
+  if (call.purpose && call.purpose.trim()) return truncateText(call.purpose, 50)
+  const args = (call.arguments ?? {}) as Record<string, unknown>
+  for (const key of SUMMARY_KEYS) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim()) return truncateText(value, 50)
+    if (Array.isArray(value) && value.length > 0) return truncateText(value.join(', '), 50)
+  }
+  const json = JSON.stringify(args)
+  if (json && json !== '{}') return truncateText(json, 50)
+  return '（无参数）'
+}
+
+function formatElapsed(ms: number): string {
+  if (ms < 1000) return ms + 'ms'
+  return (ms / 1000).toFixed(1) + 's'
+}
+
 function bootstrapContentScript(): void {
   const registry = createDefaultAdapterRegistry()
   const matched = registry.matchUrl(window.location.href)
@@ -30,8 +75,9 @@ function bootstrapContentScript(): void {
 
   let activeRunId: string | null = null
   let activeAborted = false
-  let bridgeEnabled = true
   let autoApprove = false
+  let activeCallId: string | null = null
+  let abortRequested = false
   let runningDirectionA = false
   let pendingCalls: ParsedWebToolCall[] | null = null
   let lastObservedKey = ''
@@ -69,14 +115,19 @@ function bootstrapContentScript(): void {
     if (runningDirectionA || calls.length === 0) return
     runningDirectionA = true
     ui.hidePendingApproval()
-    ui.setStatus(`正在执行 ${calls.length} 个工具...`, 'busy')
     reportState('busy')
 
     try {
       const results: ToolCallResult[] = []
+      let aborted = false
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i]
         const callId = `web-${Date.now()}-${i}`
+        const startedAt = Date.now()
+        activeCallId = callId
+        // Start log + top status: "name：summary" (busy). No aggregate "N tools" line.
+        ui.setStatus(`${call.name}：${summarizeCall(call)}`, 'busy')
+        ui.setExecuting(true)
         const res = await chrome.runtime.sendMessage<{
           ok: boolean
           result?: ToolCallResult
@@ -90,8 +141,12 @@ function bootstrapContentScript(): void {
             siteId: adapter.id,
           },
         })
+        ui.setExecuting(false)
+        activeCallId = null
+        const elapsed = formatElapsed(Date.now() - startedAt)
+        const failed = !res.ok || !res.result || Boolean(res.result.isError)
         if (res.ok && res.result) {
-          ui.setConnected(true)
+          if (!res.result.isError) ui.setConnected(true)
           results.push(res.result)
         } else {
           if (res.error?.includes('WebSocket not connected')) ui.setConnected(false)
@@ -101,31 +156,44 @@ function bootstrapContentScript(): void {
             isError: true,
           })
         }
+
+        if (abortRequested) {
+          ui.appendLog(`已中断 ${call.name}（${elapsed}）`, 'warn')
+          aborted = true
+          break
+        }
+        if (failed) {
+          const rawErr = (res.ok && res.result ? res.result.content : res.error) ?? '未知错误'
+          ui.appendLog(`✗ ${call.name}（${elapsed}）：${truncateText(rawErr, 50)}`, 'error')
+        } else {
+          ui.appendLog(`✓ ${call.name}（${elapsed}）`, 'idle')
+        }
+      }
+
+      if (aborted) {
+        ui.setStatus('已中断', 'warn', false)
+        return
       }
 
       const reply = formatToolResultsForWeb(results)
       await adapter.fillPrompt(reply)
       await sleep(500)
       await adapter.submit()
-      ui.setStatus('已回填工具结果', 'idle')
+      // Only refresh top status; the per-call results already logged above.
+      ui.setStatus('已回填工具结果', 'idle', false)
     } catch (err) {
       ui.setStatus(err instanceof Error ? err.message : '工具执行出错', 'error')
     } finally {
       runningDirectionA = false
       pendingCalls = null
+      abortRequested = false
+      activeCallId = null
+      ui.setExecuting(false)
       reportState(adapter.isLoggedIn() ? 'idle' : 'logged_out')
     }
   }
 
   const ui = createFloatingBar(adapter.displayName, {
-    onToggleBridge(enabled) {
-      bridgeEnabled = enabled
-      ui.setStatus(enabled ? '监听中' : '已暂停', enabled ? 'idle' : 'paused')
-      if (!enabled) {
-        pendingCalls = null
-        ui.hidePendingApproval()
-      }
-    },
     onToggleAutoApprove(enabled) {
       autoApprove = enabled
     },
@@ -143,9 +211,38 @@ function bootstrapContentScript(): void {
             return
           }
           ui.setConnected(true)
-          await adapter.fillPrompt(buildInitToolsPrompt(res.result.tools))
+          await adapter.fillPrompt(buildToolsSystemPrompt(res.result))
           ui.setStatus(`已注入 ${res.result.tools.length} 个工具`, 'idle')
         })
+    },
+    onHandoff() {
+      void adapter
+        .fillPrompt(buildHandoffPrompt())
+        .then(() => ui.setStatus('已填入跨会话接力提示词', 'idle'))
+        .catch((err) =>
+          ui.setStatus(err instanceof Error ? err.message : '填入接力提示词失败', 'error'),
+        )
+    },
+    onReconnect() {
+      ui.setStatus('正在重连网关...', 'busy')
+      void chrome.runtime
+        .sendMessage<{ ok?: boolean; error?: string }>({ type: 'content:reconnect' })
+        .then((res) => {
+          if (res && res.ok === false) ui.setStatus(res.error ?? '重连失败', 'error')
+        })
+        .catch(() => ui.setStatus('重连请求失败', 'error'))
+    },
+    onInterrupt() {
+      const callId = activeCallId
+      if (!callId) {
+        ui.setStatus('当前没有可中断的调用', 'warn')
+        return
+      }
+      abortRequested = true
+      ui.setStatus('正在中断工具执行...', 'warn', false)
+      void chrome.runtime
+        .sendMessage({ type: 'content:tools.abort', payload: { callId } })
+        .catch(() => undefined)
     },
     onApprovePending() {
       if (pendingCalls) {
@@ -176,7 +273,7 @@ function bootstrapContentScript(): void {
 
   // Direction A watcher: detects completed assistant messages containing ```json tool calls
   setInterval(() => {
-    if (!bridgeEnabled || activeRunId !== null || runningDirectionA || pendingCalls !== null) {
+    if (activeRunId !== null || runningDirectionA || pendingCalls !== null) {
       return
     }
     const snap = adapter.readLatestResponse()
@@ -199,7 +296,7 @@ function bootstrapContentScript(): void {
       void executeDirectionACalls(calls)
     } else {
       pendingCalls = calls
-      ui.showPendingApproval(calls.map((c) => c.name))
+      ui.showPendingApproval(calls.map((c) => ({ name: c.name, purpose: c.purpose })))
       ui.setStatus(`等待确认（${calls.length} 个工具）`, 'warn')
     }
   }, 400)

@@ -114,6 +114,7 @@ export function formatToolResultsForWeb(results: readonly ToolCallResult[]): str
             status: r.isError ? 'error' : 'success',
             output: r.content,
             ...(r.truncated ? { truncated: true, spillPath: r.spillPath } : {}),
+            ...(r.contextUpdate ? { contextUpdate: r.contextUpdate } : {}),
           },
           null,
           2,

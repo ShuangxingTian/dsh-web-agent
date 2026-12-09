@@ -481,6 +481,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 
+  if (msg.type === 'content:reconnect') {
+    // Manual reconnect requested from the floating bar's status dot: tear down
+    // any existing socket (its close handler is neutralised by nulling socket
+    // first) and hand control back to connectGateway for a fresh handshake.
+    const oldSocket = socket
+    socket = null
+    authenticated = false
+    connectPromise = null
+    stopHeartbeat()
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    try {
+      oldSocket?.close()
+    } catch {
+      // ignore
+    }
+    broadcastConnectionState(false)
+    void connectGateway()
+      .then((ok) => sendResponse({ ok }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
+    return true
+  }
+
   if (msg.type === 'content:web.turn_done') {
     const payload = msg.payload as { runId?: string; result?: WebRunTurnResult }
     const runId = payload?.runId
