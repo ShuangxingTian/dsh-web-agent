@@ -257,11 +257,6 @@ export function buildToolsSystemPrompt(
   return lines.join('\n')
 }
 
-/** Backward-compatible alias: build the prompt from a bare tool array. */
-export function buildInitToolsPrompt(tools: readonly ExposedToolSchema[]): string {
-  return buildToolsSystemPrompt(tools)
-}
-
 /**
  * Build the "cross-session handoff" prompt. It asks the current webpage AI to
  * produce a structured, self-contained context blob that can be pasted into a

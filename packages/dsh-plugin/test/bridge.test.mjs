@@ -5,7 +5,6 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { apply } from '../dist/index.js'
-import { DEFAULT_WORKSPACE_ALLOW_TOOLS } from '../dist/tool-bridge.js'
 
 // Track every client socket so a test that forgot to close (or a rejected
 // handshake) cannot keep the runner alive after all tests finish.
@@ -60,7 +59,6 @@ function createHarness(config = {}, tools = makeMockTools([
   { name: 'terminal_send', description: 'Type into a terminal', parameters: { type: 'object', properties: {} } },
 ]), services = {}) {
   let cleanupEffect = null
-  let registeredProvider = null
   const baseAgent = services.agent ?? {
     id: 'agent-1',
     status: 'idle',
@@ -69,12 +67,6 @@ function createHarness(config = {}, tools = makeMockTools([
   const agentList = [...(services.agents ?? [baseAgent])]
   const defaultAgent = services.agent ?? agentList[0]
   const subagentsObj = {
-    registerProvider: (provider) => {
-      registeredProvider = provider
-      return () => {
-        registeredProvider = null
-      }
-    },
     ...(services.subagentRunner ?? {}),
   }
   const service = apply(
@@ -97,7 +89,6 @@ function createHarness(config = {}, tools = makeMockTools([
   )
   return {
     service,
-    getProvider: () => registeredProvider,
     async cleanup() {
       if (typeof cleanupEffect === 'function') await cleanupEffect()
     },
@@ -342,46 +333,19 @@ test('a socket disconnect removes that client\u2019s tabs and releases their loc
 })
 
 // ---------------------------------------------------------------------------
-// 4. Subagent start refuses an exhausted maxDepth budget
-// ---------------------------------------------------------------------------
-
-test('web-ai subagent start rejects maxDepth 0', async () => {
-  const harness = createHarness()
-  try {
-    const provider = harness.getProvider()
-    assert.ok(provider, 'web-ai provider must be registered')
-    assert.equal(provider.name, 'web-ai')
-    const ac = new AbortController()
-    await assert.rejects(
-      () =>
-        provider.start({
-          cwd: process.cwd(),
-          agentPreset: 'gemini',
-          prompt: [{ type: 'text', text: 'hello' }],
-          signal: ac.signal,
-          maxDepth: 0,
-        }),
-      /NO_DEPTH_BUDGET|maxDepth/,
-    )
-  } finally {
-    await harness.cleanup()
-  }
-})
-
-// ---------------------------------------------------------------------------
 // 5. Wildcard allowTools + deny precedence
 // ---------------------------------------------------------------------------
 
-test('wildcard allowTools admits write/edit/skill* while denyTools blocks web_ai_subagent', async () => {
+test('wildcard allowTools admits write/edit/skill* while denyTools blocks subagent', async () => {
   const tools = makeMockTools([
     { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
     { name: 'write', description: 'Write', parameters: { type: 'object', properties: {} } },
     { name: 'edit', description: 'Edit', parameters: { type: 'object', properties: {} } },
     { name: 'skill_run', description: 'Run a skill', parameters: { type: 'object', properties: {} } },
-    { name: 'web_ai_subagent', description: 'Loop risk', parameters: { type: 'object', properties: {} } },
+    { name: 'subagent', description: 'Loop risk', parameters: { type: 'object', properties: {} } },
   ])
   const harness = createHarness(
-    { allowTools: ['skill*', 'edit', 'write'], denyTools: ['web_ai_subagent'] },
+    { allowTools: ['skill*', 'edit', 'write'], denyTools: ['subagent'] },
     tools,
   )
   const { host, port, token } = await harness.service.gateway.start()
@@ -404,7 +368,7 @@ test('wildcard allowTools admits write/edit/skill* while denyTools blocks web_ai
 
     const denied = await ext.sendReq('tools.call', {
       callId: 'c-denied',
-      name: 'web_ai_subagent',
+      name: 'subagent',
       args: {},
       siteId: 'gemini',
       tabId: 42,
@@ -490,14 +454,6 @@ test('mintHandshakeToken issues a fresh token for a second pairing on the same g
 })
 
 // ---------------------------------------------------------------------------
-// 8. Workspace allowlist carries the PTC + skill bridge tools
-// ---------------------------------------------------------------------------
-test('workspace allowlist excludes run_code but includes dsh_get_skill', () => {
-  assert.ok(!DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('run_code'), 'run_code must NOT be in the workspace allowlist')
-  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('dsh_get_skill'), 'dsh_get_skill must be in the workspace allowlist')
-})
-
-// ---------------------------------------------------------------------------
 // 9. dsh_get_skill loads a skill body, path and resource base
 // ---------------------------------------------------------------------------
 test('dsh_get_skill returns skill body, path and unknown-name error', async () => {
@@ -553,9 +509,9 @@ test('dsh_get_skill returns skill body, path and unknown-name error', async () =
 })
 
 // ---------------------------------------------------------------------------
-// 10. PTC mode exposes only the safe bridge tools (no ptcTools list)
+// 10. PTC mode exposes only the safe bridge tools
 // ---------------------------------------------------------------------------
-test('PTC mode exposes only safe bridge tools at top level (never run_code, no ptcTools)', async () => {
+test('PTC mode exposes only safe bridge tools at top level (never run_code)', async () => {
   const tools = makeMockTools([
     { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
     { name: 'write', description: 'Write', parameters: { type: 'object', properties: {} } },
@@ -580,7 +536,6 @@ test('PTC mode exposes only safe bridge tools at top level (never run_code, no p
     const topNames = listed.tools.map((t) => t.name).sort()
     assert.deepEqual(topNames, ['dsh_attach_file', 'dsh_delegate', 'dsh_delegate_cancel', 'dsh_delegate_status', 'dsh_get_skill'], 'PTC top level must expose ONLY the safe bridge tools')
     assert.ok(!topNames.includes('run_code'), 'run_code must never appear in tools.list.tools')
-    assert.equal(listed.ptcTools, undefined, 'no ptcTools reference list should be returned')
 
     // Even when configured in allowTools, a direct top-level run_code call is rejected.
     const direct = await ext.sendReq('tools.call', {
@@ -668,9 +623,7 @@ test('projectInstructions loads AGENTS.md from cwd, truncates and reports change
 // ---------------------------------------------------------------------------
 // 13. LSP/MCP patterns stay allowlisted, but PTC exposes only bridge tools
 // ---------------------------------------------------------------------------
-test('workspace allowlist keeps lsp/mcp patterns while PTC exposes only bridge tools', async () => {
-  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('lsp*'))
-  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('mcp__*'))
+test('PTC exposes only bridge tools (lsp/mcp stay internal)', async () => {
   const tools = makeMockTools([
     { name: 'run_code', description: 'Run', parameters: { type: 'object', properties: {} } },
     { name: 'lsp', description: 'Language server', parameters: { type: 'object', properties: {} } },
@@ -689,7 +642,6 @@ test('workspace allowlist keeps lsp/mcp patterns while PTC exposes only bridge t
     const ext = await connectMockExtension(url, token, { clientId: 'client-lsp' })
     await ext.sendReq('tab.register', { tab: tabInfo(42) })
     const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
-    assert.equal(listed.ptcTools, undefined, 'no ptcTools reference list should be returned')
     assert.ok(!listed.tools.some((t) => t.name === 'lsp'), 'lsp must not be exposed directly in PTC mode')
     assert.ok(!listed.tools.some((t) => t.name === 'mcp__fs__read_file'), 'mcp tools must not be exposed directly in PTC mode')
     assert.ok(!listed.tools.some((t) => t.name === 'run_code'), 'run_code must never be exposed at top level')

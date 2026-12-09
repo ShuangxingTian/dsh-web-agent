@@ -7,9 +7,6 @@ import type {
   TabRegisterParams,
   TabStateEvent,
   TabUnregisterParams,
-  WebAbortTurnParams,
-  WebRunTurnParams,
-  WebRunTurnResult,
 } from '@dsh-web-agent/protocol'
 import { LocalWsGateway } from './gateway.js'
 import {
@@ -28,22 +25,14 @@ import {
   type DshSkillsService,
   type DshSubagentRunner,
   type DshSystemPromptService,
-  type DshToolRegistration,
   type DshToolsService,
 } from './tool-bridge.js'
-import {
-  createWebAiSubagentProvider,
-  type DshSubagentsService,
-  type DshSubagentProvider,
-} from './subagent.js'
 import {
   createLogger,
   getSubagents,
   inspectHostCapabilities,
   listRootAgents as compatListRootAgents,
   registerEffect,
-  registerSubagentProvider,
-  registerTool,
   resolveActiveAgent,
   resolveService,
   summarizeSessions as compatSummarizeSessions,
@@ -59,29 +48,17 @@ export {
 } from './launcher.js'
 export { attachToolBridge } from './tool-bridge.js'
 export type { DshToolRegistration, DshToolsService, ToolBridgeOptions } from './tool-bridge.js'
-export { createWebAiSubagentProvider } from './subagent.js'
-export type {
-  DshSubagentProvider,
-  DshSubagentResult,
-  DshSubagentRun,
-  DshSubagentStartRequest,
-  DshSubagentsService,
-  WebSubagentOptions,
-} from './subagent.js'
 
 export interface WebAiBridgeConfig {
   readonly host?: string
   readonly port?: number
   readonly allowedOrigins?: readonly string[]
-  readonly defaultTurnTimeoutMs?: number
   readonly defaultSite?: SiteId
-  readonly subagentProviderName?: string
   readonly allowTools?: readonly string[]
   readonly denyTools?: readonly string[]
   readonly maxResultChars?: number
   readonly maxConcurrentPerSite?: number
   readonly leaseTimeoutMs?: number
-  readonly newChatPerRun?: boolean
   readonly extensionDir?: string
   readonly profileDir?: string
   readonly browserExecutablePath?: string
@@ -89,7 +66,7 @@ export interface WebAiBridgeConfig {
 
 export interface CordisLikeContext {
   readonly tools?: DshToolsService
-  readonly subagents?: DshSubagentsService
+  readonly subagents?: DshSubagentRunner
   readonly agents?: {
     currentInitiator?(): DshAgent | undefined
     list?(): readonly DshAgent[]
@@ -104,11 +81,6 @@ export interface CordisLikeContext {
 export interface WebAiBridgeService {
   readonly gateway: LocalWsGateway
   readonly tabs: TabPool
-  readonly subagentProvider: DshSubagentProvider
-  runWebTurn(
-    params: Omit<WebRunTurnParams, 'tabId'>,
-    signal: AbortSignal,
-  ): Promise<WebRunTurnResult>
 }
 
 export const name = 'dsh-web-agent'
@@ -159,10 +131,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
 
   // All DSH service access goes through dsh-compat (ctx[name] ?? ctx.get(name)).
   const toolsService = resolveService<DshToolsService>(ctx, 'tools')
-  const subagentsFacade = getSubagents(ctx)
-  const subagentsRaw = subagentsFacade.service as unknown as
-    | (DshSubagentsService & DshSubagentRunner)
-    | undefined
+  const subagentsRaw = getSubagents(ctx).service as unknown as DshSubagentRunner | undefined
   const resolveSubagents = (): DshSubagentRunner | undefined => getSubagents(ctx).service
 
   const unregRegister = gateway.handle<TabRegisterParams, { ok: true }>(
@@ -195,9 +164,6 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
       // Never allow top-level run_code from web AI sessions: it corrupts the DSH
       // session log when dispatched on an idle agent. Internal tools go via dsh_delegate.
       'run_code',
-      'web_ai_launch',
-      'web_ai_status',
-      'web_ai_subagent',
       'subagent',
       'subagent_fork',
       'wait_agent',
@@ -217,48 +183,13 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         sessionTitle: resolveService<DshSessionTitleService>(ctx, 'sessionTitle'),
         subagents: subagentsRaw,
         getSubagents: resolveSubagents,
-        isolatedProviderExclude: [config.subagentProviderName ?? 'web-ai'],
+        isolatedProviderExclude: ['web-ai'],
         skills: resolveService<DshSkillsService>(ctx, 'skills'),
         sandboxPolicy: resolveService<DshSandboxPolicyService>(ctx, 'sandboxPolicy'),
         approval: resolveService<DshApprovalService>(ctx, 'approval'),
         systemPrompt: resolveService<DshSystemPromptService>(ctx, 'systemPrompt'),
       })
     : () => undefined
-
-  const runWebTurn: WebAiBridgeService['runWebTurn'] = async (params, signal) => {
-    const lease = await tabs.acquire(params.siteId, signal)
-    const timeoutMs = params.timeoutMs ?? config.defaultTurnTimeoutMs ?? 180_000
-    const onAbort = () => {
-      const abortPayload: WebAbortTurnParams = {
-        runId: params.runId,
-        tabId: lease.tab.tabId,
-      }
-      void gateway.request('web.abort_turn', abortPayload).catch(() => undefined)
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    try {
-      return await gateway.request<WebRunTurnParams, WebRunTurnResult>(
-        'web.run_turn',
-        { ...params, tabId: lease.tab.tabId, timeoutMs },
-        { timeoutMs: timeoutMs + 10_000, signal },
-      )
-    } finally {
-      signal.removeEventListener('abort', onAbort)
-      lease.release()
-    }
-  }
-
-  const subagentProvider = createWebAiSubagentProvider(
-    { runWebTurn },
-    {
-      providerName: config.subagentProviderName ?? 'web-ai',
-      defaultSite: config.defaultSite ?? 'gemini',
-      newChatPerRun: config.newChatPerRun ?? false,
-    },
-  )
-
-  const unregSubagent = registerSubagentProvider(subagentsFacade, subagentProvider)
 
   const getBridgeStatus = () => {
     const addr = gateway.address
@@ -407,105 +338,11 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     return false
   })
 
-  const registeredToolDisposers: Array<() => void> = []
-  if (toolsService?.register) {
-    const launchTool: DshToolRegistration = {
-      name: 'web_ai_launch',
-      description:
-        'Launch an isolated Edge/Chrome browser profile with the DSH Web Agent extension loaded and automatically pair it with this DSH session for Gemini, ChatGPT, DeepSeek, or Claude.',
-      parameters: {
-        type: 'object',
-        properties: {
-          site: {
-            type: 'string',
-            description: 'Target AI web site id (gemini, chatgpt, deepseek, claude). Defaults to gemini.',
-          },
-          targetUrl: {
-            type: 'string',
-            description: 'Optional explicit URL to open after handshake.',
-          },
-          extensionDir: {
-            type: 'string',
-            description: 'Optional path to the unpacked browser-extension directory.',
-          },
-        },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            status: { type: 'string' },
-            site: { type: 'string' },
-            gatewayUrl: { type: 'string' },
-            handshakeUrl: { type: 'string' },
-            extensionDir: { type: 'string' },
-          },
-          required: ['status', 'site', 'gatewayUrl', 'handshakeUrl', 'extensionDir'],
-        },
-        render(_args, value) {
-          return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
-        },
-      },
-      async execute(rawArgs) {
-        const args = (rawArgs ?? {}) as {
-          site?: SiteId
-          targetUrl?: string
-          extensionDir?: string
-        }
-        return await performLaunch(args)
-      },
-    }
-
-    const statusTool: DshToolRegistration = {
-      name: 'web_ai_status',
-      description:
-        'Inspect the DSH Web Agent gateway status, connected browser extensions, and registered AI web tabs.',
-      parameters: {
-        type: 'object',
-        properties: {},
-      },
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            gatewayUrl: { type: 'string' },
-            connectedClients: { type: 'array', items: { type: 'string' } },
-            tabs: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  tabId: { type: 'number' },
-                  siteId: { type: 'string' },
-                  url: { type: 'string' },
-                  status: { type: 'string' },
-                },
-                required: ['tabId', 'siteId', 'url', 'status'],
-              },
-            },
-          },
-          required: ['gatewayUrl', 'connectedClients', 'tabs'],
-        },
-        render(_args, value) {
-          return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
-        },
-      },
-      async execute() {
-        return getBridgeStatus()
-      },
-    }
-
-    registeredToolDisposers.push(registerTool(toolsService, launchTool))
-    registeredToolDisposers.push(registerTool(toolsService, statusTool))
-  }
-
   registerEffect(ctx, () => {
     void gateway.start().then(({ host, port }) => {
       log?.info(`Web AI bridge listening on ws://${host}:${port}`)
     })
     return async () => {
-      for (const dispose of registeredToolDisposers) dispose()
-      unregSubagent()
       unregToolBridge()
       unregRegister()
       unregUnregister()
@@ -519,7 +356,5 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
   return {
     gateway,
     tabs,
-    subagentProvider,
-    runWebTurn,
   }
 }

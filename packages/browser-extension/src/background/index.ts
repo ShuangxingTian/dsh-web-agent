@@ -10,9 +10,6 @@ import type {
   ToolCallResult,
   ToolsListParams,
   ToolsListResult,
-  WebAbortTurnParams,
-  WebRunTurnParams,
-  WebRunTurnResult,
   WsFrame,
   WsRequestFrame,
 } from '@dsh-web-agent/protocol'
@@ -125,10 +122,6 @@ async function focusOrOpenSiteTab(siteId: SiteId, explicitUrl?: string, active =
   return tab.id ?? -1
 }
 
-/** In-flight web.run_turn requests awaiting a content-script completion message, keyed by runId. */
-const pendingTurns = new Map<string, { frameId: string }>()
-const pendingTurnKeepalives = new Map<string, ReturnType<typeof setInterval>>()
-
 function sendFrame(frame: WsFrame): void {
   if (socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify(frame))
@@ -188,42 +181,9 @@ async function syncRegisteredTabs(): Promise<void> {
 }
 
 async function handleIncomingRequest(frame: WsRequestFrame): Promise<void> {
-  // web.run_turn completes asynchronously: accept immediately, let the content
-  // script drive generation, and answer the WS request only when content posts
-  // `content:web.turn_done`. This avoids holding an async response channel open
-  // across a long generation (which dies when the MV3 worker is recycled).
-  if (frame.method === 'web.run_turn') {
-    const params = frame.params as WebRunTurnParams
-    pendingTurns.set(params.runId, { frameId: frame.id })
-    const keepalive = setInterval(() => {
-      void chrome.storage.local.get('__dsh_keepalive').catch(() => undefined)
-    }, 20_000)
-    pendingTurnKeepalives.set(params.runId, keepalive)
-    try {
-      await chrome.tabs.sendMessage(params.tabId, { type: 'dsh:web.run_turn', params })
-    } catch (err) {
-      clearInterval(keepalive)
-      pendingTurnKeepalives.delete(params.runId)
-      pendingTurns.delete(params.runId)
-      sendFrame({
-        kind: 'res',
-        id: frame.id,
-        ok: false,
-        error: { code: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : String(err) },
-      })
-    }
-    return
-  }
-
   try {
     let result: unknown
-    if (frame.method === 'web.abort_turn') {
-      const params = frame.params as WebAbortTurnParams
-      result = await chrome.tabs.sendMessage(params.tabId, {
-        type: 'dsh:web.abort_turn',
-        params,
-      })
-    } else if (frame.method === 'tab.open') {
+    if (frame.method === 'tab.open') {
       const params = frame.params as TabOpenParams
       const tabId = await focusOrOpenSiteTab(params.siteId, params.url, params.active ?? false)
       const openResult: TabOpenResult = { tabId }
@@ -384,7 +344,7 @@ function connectGateway(): Promise<boolean> {
           pending.delete(reqId)
         }
         // Do not tight-loop reconnect when the server explicitly rejected auth
-        // (e.g. DSH restarted and needs a fresh web_ai_launch handshake).
+        // (e.g. DSH restarted and needs a fresh handshake).
         if (ev.code !== 4001) {
           scheduleReconnect()
         }
@@ -544,27 +504,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((ok) => sendResponse({ ok }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
     return true
-  }
-
-  if (msg.type === 'content:web.turn_done') {
-    const payload = msg.payload as { runId?: string; result?: WebRunTurnResult }
-    const runId = payload?.runId
-    if (!runId) {
-      sendResponse({ ok: false, error: 'missing runId' })
-      return false
-    }
-    const pendingTurn = pendingTurns.get(runId)
-    if (pendingTurn) {
-      pendingTurns.delete(runId)
-      const keepalive = pendingTurnKeepalives.get(runId)
-      if (keepalive) {
-        clearInterval(keepalive)
-        pendingTurnKeepalives.delete(runId)
-      }
-      sendFrame({ kind: 'res', id: pendingTurn.frameId, ok: true, result: payload.result })
-    }
-    sendResponse({ ok: true })
-    return false
   }
 
   return false

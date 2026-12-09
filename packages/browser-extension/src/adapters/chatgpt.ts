@@ -17,11 +17,6 @@ const STOP_SELECTORS = [
   'button[aria-label*="Stop"]',
 ] as const
 
-const NEW_CHAT_SELECTORS = [
-  'a[data-testid="create-new-chat-button"]',
-  'button[aria-label*="New chat"]',
-] as const
-
 const RESPONSE_SELECTORS = [
   '[data-message-author-role="assistant"] .markdown',
   'article[data-testid^="conversation-turn-"] .markdown',
@@ -70,17 +65,6 @@ export const chatgptAdapter: SiteAdapter = {
     if (!match) throw new Error('SELECTOR_BROKEN: ChatGPT send button not found')
     match.element.click()
   },
-
-  async stop(): Promise<void> {
-    queryFirst<HTMLButtonElement>(STOP_SELECTORS)?.element.click()
-  },
-
-  async startNewChat(): Promise<void> {
-    const match = queryFirst<HTMLElement>(NEW_CHAT_SELECTORS)
-    if (!match) throw new Error('SELECTOR_BROKEN: ChatGPT new chat button not found')
-    match.element.click()
-  },
-
 
   readLatestResponse(): LatestResponseSnapshot | null {
     for (const selector of RESPONSE_SELECTORS) {

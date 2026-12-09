@@ -18,12 +18,6 @@ const STOP_SELECTORS = [
   'button[aria-label*="停止"]',
 ] as const
 
-const NEW_CHAT_SELECTORS = [
-  'a[href="/"]',
-  'button[aria-label*="New chat"]',
-  'button[aria-label*="开启新对话"]',
-] as const
-
 const RESPONSE_SELECTORS = [
   '.ds-markdown',
   '[class*="markdown"]',
@@ -81,17 +75,6 @@ export const deepseekAdapter: SiteAdapter = {
     if (!match) throw new Error('SELECTOR_BROKEN: DeepSeek send button not found')
     match.element.click()
   },
-
-  async stop(): Promise<void> {
-    queryFirst<HTMLElement>(STOP_SELECTORS)?.element.click()
-  },
-
-  async startNewChat(): Promise<void> {
-    const match = queryFirst<HTMLElement>(NEW_CHAT_SELECTORS)
-    if (!match) throw new Error('SELECTOR_BROKEN: DeepSeek new chat button not found')
-    match.element.click()
-  },
-
 
   readLatestResponse(): LatestResponseSnapshot | null {
     for (const selector of RESPONSE_SELECTORS) {

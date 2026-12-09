@@ -29,8 +29,6 @@ export interface SiteAdapter {
   getInputText?(): string
   attachFiles?(files: File[]): Promise<boolean>
   submit(): Promise<void>
-  stop(): Promise<void>
-  startNewChat(): Promise<void>
   readLatestResponse(): LatestResponseSnapshot | null
 }
 

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   formatCompactToolSignature,
-  buildInitToolsPrompt,
   buildToolsSystemPrompt,
   buildHandoffPrompt,
 } from '../dist/content/prompt-builder.js'
@@ -67,9 +66,9 @@ test('formatCompactToolSignature renders required/optional/enum/array markers', 
   assert.ok(sig.length < 160, `signature should be compact, got ${sig.length}`)
 })
 
-test('buildInitToolsPrompt keeps only compact signatures and is far shorter than raw JSON Schema', () => {
+test('buildToolsSystemPrompt keeps only compact signatures and is far shorter than raw JSON Schema', () => {
   const tools = [makeVerboseTool('alpha'), makeVerboseTool('beta')]
-  const prompt = buildInitToolsPrompt(tools)
+  const prompt = buildToolsSystemPrompt(tools)
   const raw = JSON.stringify(tools, null, 2)
   assert.match(prompt, /"dsh_action":"call"/)
   assert.match(prompt, /read \/ write \/ edit \/ glob \/ grep/)
@@ -190,10 +189,6 @@ test('buildToolsSystemPrompt renders sections from a full ToolsListResult (no PT
   const result = {
     tools: [delegate, nativeRead],
     runtimeContext: { cwd: 'D:/proj', sandboxMode: 'workspace-write', approvalPolicy: 'ask', presentationMode: 'ptc' },
-    ptcTools: [
-      { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
-      { name: 'grep', description: 'Search', parameters: { type: 'object', properties: {} } },
-    ],
     skills: [{ name: 'rtl-code', description: 'RTL coding guidance. More detail here.' }],
   }
   const prompt = buildToolsSystemPrompt(result)
@@ -208,8 +203,7 @@ test('buildToolsSystemPrompt renders sections from a full ToolsListResult (no PT
   assert.ok(prompt.includes('- dsh_delegate('))
   assert.ok(prompt.includes('- read('))
   assert.ok(!prompt.includes('PTC 模式'), 'no PTC section')
-  assert.ok(!prompt.includes('ptcTools'), 'ptcTools list must not be rendered')
-  assert.ok(!prompt.includes('- grep('), 'ptcTools entries must not leak into the tools list')
+  assert.ok(!prompt.includes('- grep('), 'unlisted tools must not leak into the tools list')
   assert.ok(prompt.includes('## 4) DSH Skills 目录'))
   assert.ok(prompt.includes('rtl-code'))
 })
@@ -217,25 +211,22 @@ test('buildToolsSystemPrompt renders sections from a full ToolsListResult (no PT
 test('buildToolsSystemPrompt accepts a bare tool array and emits no PTC section', () => {
   const tool = { name: 'read', description: 'Read a file.', parameters: { type: 'object', properties: {} } }
   const fromArray = buildToolsSystemPrompt([tool])
-  assert.equal(fromArray, buildInitToolsPrompt([tool]), 'array input should match the legacy builder')
+  assert.equal(fromArray, buildToolsSystemPrompt({ tools: [tool] }), 'bare-array input should match the object form')
   assert.ok(fromArray.includes('- read('))
   assert.ok(!fromArray.includes('PTC 模式'), 'no PTC section')
-  assert.ok(!fromArray.includes('ptcTools'), 'no ptcTools list')
   assert.ok(!fromArray.includes('## 2) DSH 运行时上下文'), 'no runtime section without runtimeContext')
   assert.ok(!fromArray.includes('dsh_attach_file'), 'no attach note when tool absent')
 })
 
-test('buildToolsSystemPrompt ignores legacy ptcTools and never emits a PTC section or run_code example', () => {
+test('buildToolsSystemPrompt never emits a PTC section or run_code example for a bridge-only list', () => {
   const result = {
     tools: [delegate],
-    ptcTools: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }],
   }
   const prompt = buildToolsSystemPrompt(result)
   assert.ok(!/##[^\n]*PTC/.test(prompt), 'no PTC section heading')
-  assert.ok(!prompt.includes('ptcTools'), 'ptcTools must be ignored')
   assert.ok(!prompt.includes('"name":"run_code"'), 'no run_code call example')
   assert.ok(!prompt.includes('- run_code('), 'run_code must not be a callable tool')
-  assert.ok(!prompt.includes('- read('), 'ptcTools must not leak into tools list')
+  assert.ok(!prompt.includes('- read('), 'unlisted tools must not leak into the tools list')
   assert.ok(prompt.includes('dsh_delegate'))
 })
 

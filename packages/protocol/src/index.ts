@@ -17,7 +17,6 @@ export interface SiteCapabilities {
   readonly fileUpload: boolean
   readonly stopGeneration: boolean
   readonly newChat: boolean
-  readonly networkIntercept?: boolean
 }
 
 export interface TabInfo {
@@ -50,7 +49,6 @@ export type ProtocolErrorCode =
 export interface ProtocolError {
   readonly code: ProtocolErrorCode
   readonly message: string
-  readonly retryable?: boolean
 }
 
 export interface WsRequestFrame<TParams = unknown> {
@@ -119,7 +117,6 @@ export interface TabStateEvent {
   readonly tabId: number
   readonly siteId: SiteId
   readonly status: TabStatus
-  readonly reason?: string
 }
 
 export interface TabOpenParams {
@@ -201,8 +198,6 @@ export interface ToolsListResult {
   readonly runtimeContext?: RuntimeContextInfo
   /** Live skill catalog summaries. */
   readonly skills?: readonly SkillCatalogEntry[]
-  /** Under PTC mode: native tools callable from inside a run_code program. */
-  readonly ptcTools?: readonly ExposedToolSchema[]
   /** Project instructions (AGENTS.md / CLAUDE.md) discovered from the session cwd. */
   readonly projectInstructions?: ProjectInstructions
   /** Summary of the DSH session this tool list is bound to. */
@@ -237,52 +232,6 @@ export interface ToolAbortParams {
   readonly callId: string
   /** Session the aborted call was targeting (advisory routing hint). */
   readonly targetSessionId?: string
-}
-
-// --- Direction B: DSH -> Web AI Subagent ---
-
-export interface WebAttachment {
-  readonly name: string
-  readonly mimeType: string
-  readonly base64: string
-}
-
-export interface WebRunTurnParams {
-  readonly runId: string
-  readonly tabId: number
-  readonly siteId: SiteId
-  readonly prompt: string
-  readonly attachments?: readonly WebAttachment[]
-  readonly newChat?: boolean
-  readonly allowToolLoop?: boolean
-  readonly timeoutMs?: number
-}
-
-export type WebTurnPhase =
-  | 'filling'
-  | 'submitted'
-  | 'generating'
-  | 'waiting_human'
-
-export interface WebProgressEvent {
-  readonly runId: string
-  readonly tabId: number
-  readonly phase: WebTurnPhase
-  readonly detail?: string
-}
-
-export interface WebRunTurnResult {
-  readonly runId: string
-  readonly tabId: number
-  readonly messageId: string
-  readonly text: string
-  readonly stopReason: 'completed' | 'aborted' | 'error' | 'timeout'
-  readonly diagnostic?: string
-}
-
-export interface WebAbortTurnParams {
-  readonly runId: string
-  readonly tabId: number
 }
 
 // --- Runtime Frame Guard ---

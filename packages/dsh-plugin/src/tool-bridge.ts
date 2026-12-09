@@ -448,46 +448,6 @@ export const DEFAULT_READONLY_ALLOW_TOOLS: readonly string[] = [
   'user_terminal_read',
 ]
 
-/**
- * Full workspace allowlist (read + write + terminal + skill/lsp/mcp + PTC).
- * Direct subagent spawning is omitted in favor of `dsh_delegate` so results
- * return to the web AI through the DSH main model.
- * Supports trailing-`*` prefix patterns.
- */
-export const DEFAULT_WORKSPACE_ALLOW_TOOLS: readonly string[] = [
-  // files
-  'read',
-  'write',
-  'edit',
-  'apply_patch',
-  'glob',
-  'grep',
-  'working_directory',
-  // session + deps
-  'session_*',
-  'load_workspace_dependencies',
-  // terminal / processes
-  'terminal_*',
-  'user_terminal_*',
-  'job_*',
-  // skill / delegation / attachment / other plugins
-  'dsh_delegate',
-  'dsh_delegate_status',
-  'dsh_delegate_cancel',
-  'dsh_get_skill',
-  'dsh_attach_file',
-  // NOTE: `run_code` is intentionally NOT allowlisted. Executing run_code
-  // directly through the bridge on an idle agent writes `tool/ptc-dispatch-start`
-  // outside an open turn and corrupts the DSH session log. run_code stays a
-  // DSH-internal transport; web AI reaches internal tools via `dsh_delegate`.
-  'skill*',
-  'load_skill*',
-  // LSP registers the single tool `lsp`; MCP tools are `mcp__<server>__<raw>`.
-  'lsp*',
-  'mcp_*',
-  'mcp__*',
-]
-
 /** Whether a tool name matches an allow/deny pattern (trailing `*` = prefix match). */
 export function matchesPattern(name: string, pattern: string): boolean {
   if (pattern.endsWith('*')) return name.startsWith(pattern.slice(0, -1))
@@ -903,7 +863,7 @@ export function attachToolBridge(
     denyPatterns.some((pattern) => matchesPattern(name, pattern))
 
   const isAllowed = (name: string): boolean => {
-    // deny always wins over allow (prevents e.g. web_ai_subagent loops)
+    // deny always wins over allow (prevents delegation loops)
     if (isDenied(name)) return false
     return allowPatterns.some((pattern) => matchesPattern(name, pattern))
   }
@@ -1274,8 +1234,7 @@ export function attachToolBridge(
       // PTC mode: expose ONLY the safe self-authored bridge tools that the webpage
       // can actually call directly (dsh_delegate / dsh_delegate_status /
       // dsh_delegate_cancel / dsh_get_skill / dsh_attach_file). Native DSH tools
-      // and run_code stay internal and are reached via dsh_delegate. No ptcTools
-      // reference list is emitted (the protocol field stays optional/compatible).
+      // and run_code stay internal and are reached via dsh_delegate.
       // Native mode: also expose the native tool schemas directly.
       if (snapshot.presentationMode !== 'ptc') {
         toolsOut.push(...nativeExposed)

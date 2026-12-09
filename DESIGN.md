@@ -21,11 +21,10 @@ dsh-web-agent/
     ├── dsh-plugin/                  # 可通过 dsh plugin 安装的 Cordis 插件包
     │   ├── cordis.patch.yml
     │   └── src/
-    │       ├── index.ts             # Cordis 插件入口（注册网关、工具桥、外部 Subagent）
+    │       ├── index.ts             # Cordis 插件入口（注册网关、工具桥）
     │       ├── gateway.ts           # 127.0.0.1 WS Server + Token 握手 + 双向 RPC
     │       ├── tab-pool.ts          # Tab 注册表、独占锁、站点路由与并发控制
     │       ├── tool-bridge.ts       # 方向 A：ctx.tools 映射与 spill 截断（规划中）
-    │       ├── subagent.ts          # 方向 B：外部 SubagentProvider（规划中）
     │       └── launcher.ts          # 独立 Edge/Chrome Profile 启动器（规划中）
     └── browser-extension/           # 极薄 MV3 扩展（WS 客户端 + 多站 DOM 适配器）
         └── src/
@@ -34,7 +33,7 @@ dsh-web-agent/
             │   └── registry.ts      # 多站点 URL 匹配与注册表
             ├── background/index.ts  # MV3 Service Worker：WS 客户端 + 连接状态广播
             └── content/
-                ├── index.ts         # 内容脚本入口：桥接开关 / 方向 A 监听 / 轮次执行
+                ├── index.ts         # 内容脚本入口：桥接开关 / 方向 A 监听
                 ├── floating-bar.ts  # 悬浮条：连接灯、拖拽、桥接与审批按钮
                 ├── prompt-builder.ts# 紧凑工具签名提示词
                 └── tool-parser.ts   # 工具调用块解析与结果回填格式化
@@ -57,14 +56,12 @@ dsh-web-agent/
 | `tools.call` | 网页端输出约定工具块后，转发到 `ctx.tools.execute()` 并应用长度/spill 截断 |
 | `tools.abort` | 中止正在执行的本地工具或子代理调用 |
 
-### 3.2 方向 B（`dsh → extension`）
+### 3.2 标签页控制（`dsh → extension`）
 
 | Method | 说明 |
 |---|---|
-| `web.run_turn` | 向指定 `tabId` 下发单轮提示词（可选附件与新建对话），等待流式生成稳定后返回文本 |
-| `web.abort_turn` | DSH `AbortSignal` 触发时，指示扩展点击网页端“停止生成”按钮并释放 Tab 锁 |
 | `tab.open` | 按需打开指定站点的空闲标签页 |
-| `tab.focus` | 遇到人机验证或需要人工操作时聚焦对应标签页 |
+| `tab.focus` | 新建标签页或将已有标签页置前聚焦（可携带预绑定 DSH 会话） |
 
 ### 3.3 实时事件（`event`）
 

@@ -19,12 +19,6 @@ const STOP_SELECTORS = [
   'button.stop-button',
 ] as const
 
-const NEW_CHAT_SELECTORS = [
-  'a[aria-label*="New chat"]',
-  'a[aria-label*="发起新对话"]',
-  'button[aria-label*="New chat"]',
-] as const
-
 const RESPONSE_SELECTORS = [
   'model-response .markdown',
   'message-content .markdown',
@@ -77,20 +71,6 @@ export const geminiAdapter: SiteAdapter = {
     }
     match.element.click()
   },
-
-  async stop(): Promise<void> {
-    const match = queryFirst<HTMLButtonElement>(STOP_SELECTORS)
-    match?.element.click()
-  },
-
-  async startNewChat(): Promise<void> {
-    const match = queryFirst<HTMLElement>(NEW_CHAT_SELECTORS)
-    if (!match) {
-      throw new Error('SELECTOR_BROKEN: Gemini new chat button not found')
-    }
-    match.element.click()
-  },
-
 
   readLatestResponse(): LatestResponseSnapshot | null {
     for (const selector of RESPONSE_SELECTORS) {

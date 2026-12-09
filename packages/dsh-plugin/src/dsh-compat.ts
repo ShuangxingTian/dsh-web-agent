@@ -28,7 +28,6 @@ import type {
   DshToolRegistration,
   DshToolsService,
 } from './tool-bridge.js'
-import type { DshSubagentProvider } from './subagent.js'
 
 // ---------------------------------------------------------------------------
 // Cordis service resolution / lifecycle / logging
@@ -113,16 +112,8 @@ export function getAgentRegistry(ctx: unknown): AgentRegistryLike | undefined {
   return resolveService<AgentRegistryLike>(ctx, 'agents')
 }
 
-export function agentId(agent: DshAgent): string {
-  return agent.id
-}
-
 export function agentStatus(agent: DshAgent): 'idle' | 'running' | undefined {
   return agent.status
-}
-
-export function agentIsRunning(agent: DshAgent): boolean {
-  return agent.status === 'running'
 }
 
 export function sessionIdOf(agent: DshAgent): string {
@@ -363,13 +354,6 @@ export async function cancelAgent(agent: DshAgent, timeoutMs = 8000): Promise<Ca
 // ---------------------------------------------------------------------------
 // Session events / content blocks
 // ---------------------------------------------------------------------------
-
-export interface NormalizedAssistantEvent {
-  readonly seq?: number
-  readonly type: string
-  readonly blocks?: readonly DshContentBlock[]
-  readonly streamText?: string
-}
 
 /** Subscribe to one Agent's 'session/event'; returns an unsubscribe fn. */
 export function subscribeSessionEvents(
@@ -741,23 +725,6 @@ export async function startIsolatedRun(
     ok: false,
     text: 'ISOLATED_UNAVAILABLE: no compatible subagent start method is available; use mode="session" instead.',
   }
-}
-
-export function registerSubagentProvider(
-  facade: SubagentsFacade,
-  provider: DshSubagentProvider,
-): () => void {
-  const service = facade.service as unknown as
-    | { registerProvider?: (p: DshSubagentProvider) => () => void }
-    | undefined
-  try {
-    if (typeof service?.registerProvider === 'function') {
-      return service.registerProvider(provider)
-    }
-  } catch {
-    // ignore
-  }
-  return () => {}
 }
 
 export async function waitForTreeWork(

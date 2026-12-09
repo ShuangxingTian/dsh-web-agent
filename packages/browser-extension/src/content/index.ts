@@ -3,9 +3,6 @@ import type {
   ToolAttachment,
   ToolCallResult,
   ToolsListResult,
-  WebAbortTurnParams,
-  WebRunTurnParams,
-  WebRunTurnResult,
 } from '@dsh-web-agent/protocol'
 import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/index.js'
 import { createFloatingBar } from './floating-bar.js'
@@ -38,7 +35,6 @@ interface PendingReply {
 }
 
 const STABLE_WINDOW_MS = 800
-const POLL_INTERVAL_MS = 250
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -95,8 +91,6 @@ function bootstrapContentScript(): void {
   if (!matched) return
   const adapter: SiteAdapter = matched
 
-  let activeRunId: string | null = null
-  let activeAborted = false
   let activeCallId: string | null = null
   let abortRequested = false
   let runningDirectionA = false
@@ -124,10 +118,10 @@ function bootstrapContentScript(): void {
     })
     .catch(() => undefined)
 
-  const reportState = (status: TabStatus, reason?: string): void => {
+  const reportState = (status: TabStatus): void => {
     void chrome.runtime.sendMessage({
       type: 'content:tab.state',
-      payload: { siteId: adapter.id, status, reason },
+      payload: { siteId: adapter.id, status },
     })
   }
 
@@ -444,7 +438,7 @@ function bootstrapContentScript(): void {
 
   // Direction A watcher: detects completed assistant messages containing ```json tool calls
   setInterval(() => {
-    if (activeRunId !== null || runningDirectionA || pendingCalls !== null) {
+    if (runningDirectionA || pendingCalls !== null) {
       return
     }
     const snap = adapter.readLatestResponse()
@@ -474,104 +468,6 @@ function bootstrapContentScript(): void {
     }
   }, 400)
 
-  async function runTurn(site: SiteAdapter, params: WebRunTurnParams): Promise<WebRunTurnResult> {
-    activeRunId = params.runId
-    activeAborted = false
-    reportState('busy')
-    ui.setStatus('正在执行 DSH 委派任务...', 'busy')
-
-    try {
-      if (!site.isLoggedIn()) {
-        reportState('logged_out', 'Not logged in')
-        return {
-          runId: params.runId,
-          tabId: params.tabId,
-          messageId: '',
-          text: '',
-          stopReason: 'error',
-          diagnostic: 'LOGGED_OUT: Please sign in to the web AI site first.',
-        }
-      }
-
-      if (params.newChat && site.capabilities.newChat) {
-        await site.startNewChat()
-        await sleep(600)
-      }
-
-      const previous = site.readLatestResponse()
-      await site.fillPrompt(params.prompt)
-      await sleep(150)
-      await site.submit()
-
-      const deadline = Date.now() + (params.timeoutMs ?? 180_000)
-      let lastText = ''
-      let lastChangedAt = Date.now()
-      let sawNewResponse = false
-
-      while (Date.now() < deadline) {
-        if (activeAborted) {
-          await site.stop()
-          return {
-            runId: params.runId,
-            tabId: params.tabId,
-            messageId: '',
-            text: lastText,
-            stopReason: 'aborted',
-          }
-        }
-
-        const current = site.readLatestResponse()
-        if (
-          current &&
-          (!previous || current.messageId !== previous.messageId || current.text !== previous.text)
-        ) {
-          sawNewResponse = true
-          if (current.text !== lastText) {
-            lastText = current.text
-            lastChangedAt = Date.now()
-          }
-          if (current.isComplete && Date.now() - lastChangedAt >= STABLE_WINDOW_MS && lastText.length > 0) {
-            return {
-              runId: params.runId,
-              tabId: params.tabId,
-              messageId: current.messageId,
-              text: lastText,
-              stopReason: 'completed',
-            }
-          }
-        }
-
-        await sleep(POLL_INTERVAL_MS)
-      }
-
-      return {
-        runId: params.runId,
-        tabId: params.tabId,
-        messageId: sawNewResponse ? 'timeout-partial' : '',
-        text: lastText,
-        stopReason: 'timeout',
-        diagnostic: 'Timed out waiting for web AI response to finish.',
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      if (message.startsWith('SELECTOR_BROKEN')) {
-        reportState('selector_broken', message)
-      }
-      return {
-        runId: params.runId,
-        tabId: params.tabId,
-        messageId: '',
-        text: '',
-        stopReason: 'error',
-        diagnostic: message,
-      }
-    } finally {
-      activeRunId = null
-      ui.setStatus('空闲', 'idle')
-      reportState(site.isLoggedIn() ? 'idle' : 'logged_out')
-    }
-  }
-
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const msg = message as { type?: string; params?: unknown; connected?: unknown; targetSessionId?: unknown }
     if (msg.type === 'bg:bind_session') {
@@ -583,27 +479,6 @@ function bootstrapContentScript(): void {
       if (typeof msg.connected === 'boolean') {
         ui.setConnected(msg.connected)
         if (msg.connected) registerCurrentTab()
-      }
-      sendResponse({ ok: true })
-      return false
-    }
-    if (msg.type === 'dsh:web.run_turn') {
-      const params = msg.params as WebRunTurnParams
-      // Acknowledge immediately; report completion separately so the background
-      // never keeps a long-lived async message channel open.
-      sendResponse({ accepted: true })
-      void runTurn(adapter, params).then((result) => {
-        void chrome.runtime
-          .sendMessage({ type: 'content:web.turn_done', payload: { runId: params.runId, result } })
-          .catch(() => undefined)
-      })
-      return false
-    }
-    if (msg.type === 'dsh:web.abort_turn') {
-      const params = msg.params as WebAbortTurnParams
-      if (activeRunId === params.runId) {
-        activeAborted = true
-        void adapter.stop()
       }
       sendResponse({ ok: true })
       return false
