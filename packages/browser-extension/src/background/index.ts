@@ -1,5 +1,11 @@
+/**
+ * MV3 service-worker entry: owns tab registration/binding state and routes
+ * chrome.runtime messages between content scripts and the WsClient
+ * (./ws-client.js). All transport concerns (handshake, heartbeat,
+ * reconnect, RPC tracking) live in the client.
+ */
+
 import type {
-  HandshakeResult,
   SiteId,
   TabInfo,
   TabOpenParams,
@@ -10,20 +16,9 @@ import type {
   ToolCallResult,
   ToolsListParams,
   ToolsListResult,
-  WsFrame,
-  WsRequestFrame,
 } from '@dsh-web-agent/protocol'
-
-interface StoredGatewayConfig {
-  readonly url: string
-  readonly token: string
-  readonly sessionToken?: string
-}
-
-interface PendingRpc {
-  readonly resolve: (value: unknown) => void
-  readonly reject: (err: Error) => void
-}
+import { MSG } from '../shared/messages.js'
+import { WsClient, type GatewayConfigStore, type StoredGatewayConfig } from './ws-client.js'
 
 const STORAGE_KEY = 'dsh_web_agent_gateway'
 const CLIENT_ID_KEY = 'dsh_client_id'
@@ -42,6 +37,7 @@ async function ensureClientId(): Promise<string> {
   await chrome.storage.local.set({ [CLIENT_ID_KEY]: clientId })
   return clientId
 }
+
 const SITE_DEFAULT_URLS: Record<string, string> = {
   gemini: 'https://gemini.google.com/app',
   chatgpt: 'https://chatgpt.com/',
@@ -63,14 +59,6 @@ const SITE_URL_PREFIXES: Record<string, string> = {
   claude: 'https://claude.ai/',
 }
 
-let socket: WebSocket | null = null
-let heartbeatTimer: ReturnType<typeof setInterval> | null = null
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-let connectPromise: Promise<boolean> | null = null
-let authenticated = false
-let rpcSeq = 0
-
-const pending = new Map<string, PendingRpc>()
 const activeTabs = new Map<number, Omit<TabInfo, 'updatedAt'>>()
 // DSH session to auto-bind when a newly created tab registers / finishes loading.
 const pendingSessionByTabId = new Map<number, string>()
@@ -85,7 +73,7 @@ function broadcastConnectionState(connected: boolean): void {
   const sendAll = (tabIds: Iterable<number>): void => {
     for (const tabId of tabIds) {
       void chrome.tabs
-        .sendMessage(tabId, { type: 'bg:connection_state', connected })
+        .sendMessage(tabId, { type: MSG.ConnectionState, connected })
         .catch(() => undefined)
     }
   }
@@ -122,240 +110,65 @@ async function focusOrOpenSiteTab(siteId: SiteId, explicitUrl?: string, active =
   return tab.id ?? -1
 }
 
-function sendFrame(frame: WsFrame): void {
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify(frame))
-  }
-}
-
-function sendRequest<TParams = unknown, TResult = unknown>(
-  method: string,
-  params?: TParams,
-): Promise<TResult> {
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
-    return Promise.reject(new Error('WebSocket not connected to DSH gateway'))
-  }
-  const id = `bg-${++rpcSeq}`
-  const frame: WsRequestFrame<TParams> = { kind: 'req', id, method, params }
-  return new Promise<TResult>((resolve, reject) => {
-    pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
-    sendFrame(frame)
-  })
-}
-
-function stopHeartbeat(): void {
-  if (heartbeatTimer !== null) {
-    clearInterval(heartbeatTimer)
-    heartbeatTimer = null
-  }
-}
-
-function startHeartbeat(intervalMs: number): void {
-  stopHeartbeat()
-  heartbeatTimer = setInterval(() => {
-    if (authenticated && socket?.readyState === WebSocket.OPEN) {
-      void sendRequest('ping').catch(() => undefined)
-    }
-  }, intervalMs)
-}
-
-async function loadGatewayConfig(): Promise<StoredGatewayConfig | null> {
-  const stored = await chrome.storage.local.get(STORAGE_KEY)
-  const cfg = stored[STORAGE_KEY] as Partial<StoredGatewayConfig> | undefined
-  if (!cfg?.url || !cfg?.token) return null
-  return { url: cfg.url, token: cfg.token, sessionToken: cfg.sessionToken }
-}
-
-function scheduleReconnect(): void {
-  if (reconnectTimer !== null) return
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null
-    void connectGateway()
-  }, 3_000)
+const gatewayStore: GatewayConfigStore = {
+  async load(): Promise<StoredGatewayConfig | null> {
+    const stored = await chrome.storage.local.get(STORAGE_KEY)
+    const cfg = stored[STORAGE_KEY] as Partial<StoredGatewayConfig> | undefined
+    if (!cfg?.url || !cfg?.token) return null
+    return { url: cfg.url, token: cfg.token, sessionToken: cfg.sessionToken }
+  },
+  async save(config: StoredGatewayConfig): Promise<void> {
+    await chrome.storage.local.set({ [STORAGE_KEY]: config })
+  },
 }
 
 async function syncRegisteredTabs(): Promise<void> {
   for (const tab of activeTabs.values()) {
-    await sendRequest('tab.register', { tab }).catch(() => undefined)
+    await wsClient.request('tab.register', { tab }).catch(() => undefined)
   }
 }
 
-async function handleIncomingRequest(frame: WsRequestFrame): Promise<void> {
-  try {
-    let result: unknown
-    if (frame.method === 'tab.open') {
-      const params = frame.params as TabOpenParams
-      const tabId = await focusOrOpenSiteTab(params.siteId, params.url, params.active ?? false)
-      const openResult: TabOpenResult = { tabId }
-      result = openResult
-    } else if (frame.method === 'tab.focus') {
-      const params = frame.params as {
-        tabId?: number
-        siteId?: SiteId
-        url?: string
-        targetUrl?: string
-        newTab?: boolean
-        targetSessionId?: string
-      }
-      if (params.newTab === true) {
-        const url = params.url
-          ?? params.targetUrl
-          ?? (params.siteId ? SITE_DEFAULT_URLS[params.siteId] : undefined)
-          ?? SITE_DEFAULT_URLS.gemini
-        const created = await chrome.tabs.create({ url, active: true })
-        if (created.id !== undefined && params.targetSessionId) {
-          pendingSessionByTabId.set(created.id, params.targetSessionId)
-        }
-        result = { ok: true, tabId: created.id ?? -1 }
-      } else {
-        const tabId = params.tabId
-        if (tabId === undefined) throw new Error('tab.focus requires tabId when newTab is not true')
-        await chrome.tabs.update(tabId, { active: true })
-        result = { ok: true }
-      }
-    } else {
-      sendFrame({
-        kind: 'res',
-        id: frame.id,
-        ok: false,
-        error: { code: 'UNKNOWN_METHOD', message: `Unknown extension method: ${frame.method}` },
-      })
-      return
+const wsClient = new WsClient({
+  store: gatewayStore,
+  clientId: ensureClientId,
+  onStateChange: broadcastConnectionState,
+  onAuthenticated: syncRegisteredTabs,
+})
+
+wsClient.onRequest(async (method, params) => {
+  if (method === 'tab.open') {
+    const openParams = params as TabOpenParams
+    const tabId = await focusOrOpenSiteTab(openParams.siteId, openParams.url, openParams.active ?? false)
+    return { tabId } satisfies TabOpenResult
+  }
+  if (method === 'tab.focus') {
+    const focusParams = params as {
+      tabId?: number
+      siteId?: SiteId
+      url?: string
+      targetUrl?: string
+      newTab?: boolean
+      targetSessionId?: string
     }
-    sendFrame({ kind: 'res', id: frame.id, ok: true, result })
-  } catch (err) {
-    sendFrame({
-      kind: 'res',
-      id: frame.id,
-      ok: false,
-      error: {
-        code: 'INTERNAL_ERROR',
-        message: err instanceof Error ? err.message : String(err),
-      },
-    })
-  }
-}
-
-function connectGateway(): Promise<boolean> {
-  if (socket && socket.readyState === WebSocket.OPEN && authenticated) {
-    return Promise.resolve(true)
-  }
-  if (connectPromise) return connectPromise
-
-  connectPromise = (async (): Promise<boolean> => {
-    const id = await ensureClientId()
-    const config = await loadGatewayConfig()
-    if (!config) return false
-
-    if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
-    }
-
-    const ws = new WebSocket(config.url)
-    socket = ws
-    authenticated = false
-
-    return await new Promise<boolean>((resolveConnect) => {
-      let settled = false
-      const settle = (ok: boolean): void => {
-        if (settled) return
-        settled = true
-        resolveConnect(ok)
+    if (focusParams.newTab === true) {
+      const url =
+        focusParams.url
+        ?? focusParams.targetUrl
+        ?? (focusParams.siteId ? SITE_DEFAULT_URLS[focusParams.siteId] : undefined)
+        ?? SITE_DEFAULT_URLS.gemini
+      const created = await chrome.tabs.create({ url, active: true })
+      if (created.id !== undefined && focusParams.targetSessionId) {
+        pendingSessionByTabId.set(created.id, focusParams.targetSessionId)
       }
-
-      ws.addEventListener('open', async () => {
-        if (socket !== ws) {
-          ws.close()
-          settle(false)
-          return
-        }
-        try {
-          const res = await sendRequest<unknown, HandshakeResult>('handshake', {
-            token: config.token,
-            ...(config.sessionToken ? { sessionToken: config.sessionToken } : {}),
-            extensionVersion: '0.1.0',
-            clientId: id,
-          })
-          if (socket !== ws) {
-            settle(false)
-            return
-          }
-          authenticated = true
-          broadcastConnectionState(true)
-          startHeartbeat(res.heartbeatIntervalMs)
-          // Persist the issued session token so a later reconnect can bypass the
-          // one-time pairing token.
-          await chrome.storage.local
-            .set({
-              [STORAGE_KEY]: {
-                url: config.url,
-                token: config.token,
-                sessionToken: res.sessionToken,
-              },
-            })
-            .catch(() => undefined)
-          await syncRegisteredTabs()
-          settle(true)
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (msg.includes('UNAUTHORIZED')) {
-            // Clear expired sessionToken so we do not loop forever against a restarted DSH.
-            await chrome.storage.local
-              .set({ [STORAGE_KEY]: { url: config.url, token: config.token } })
-              .catch(() => undefined)
-          }
-          ws.close(msg.includes('UNAUTHORIZED') ? 4001 : 1000)
-          settle(false)
-        }
-      })
-
-      ws.addEventListener('message', (event) => {
-        if (socket !== ws) return
-        let frame: WsFrame
-        try {
-          frame = JSON.parse(String(event.data)) as WsFrame
-        } catch {
-          return
-        }
-        if (frame.kind === 'res') {
-          const entry = pending.get(frame.id)
-          if (!entry) return
-          pending.delete(frame.id)
-          if (frame.ok) entry.resolve(frame.result)
-          else entry.reject(new Error(`${frame.error.code}: ${frame.error.message}`))
-          return
-        }
-        if (frame.kind === 'req') {
-          void handleIncomingRequest(frame)
-        }
-      })
-
-      ws.addEventListener('close', (ev) => {
-        settle(false)
-        // Ignore stale sockets that have already been replaced by a newer handshake.
-        if (socket !== ws) return
-        authenticated = false
-        broadcastConnectionState(false)
-        stopHeartbeat()
-        socket = null
-        for (const [reqId, entry] of pending) {
-          entry.reject(new Error('WebSocket closed'))
-          pending.delete(reqId)
-        }
-        // Do not tight-loop reconnect when the server explicitly rejected auth
-        // (e.g. DSH restarted and needs a fresh handshake).
-        if (ev.code !== 4001) {
-          scheduleReconnect()
-        }
-      })
-    })
-  })().finally(() => {
-    connectPromise = null
-  })
-
-  return connectPromise
-}
+      return { ok: true, tabId: created.id ?? -1 }
+    }
+    const tabId = focusParams.tabId
+    if (tabId === undefined) throw new Error('tab.focus requires tabId when newTab is not true')
+    await chrome.tabs.update(tabId, { active: true })
+    return { ok: true }
+  }
+  throw { code: 'UNKNOWN_METHOD', message: `Unknown extension method: ${method}` }
+})
 
 const handledHandshakeTokens = new Set<string>()
 
@@ -370,12 +183,7 @@ function tryHandleHandshakeUrl(tabId: number, rawUrl?: string): void {
     handledHandshakeTokens.add(token)
     const wsUrl = `ws://127.0.0.1:${parsed.port}`
     void chrome.storage.local.set({ [STORAGE_KEY]: { url: wsUrl, token } }).then(async () => {
-      const oldSocket = socket
-      socket = null
-      authenticated = false
-      connectPromise = null
-      oldSocket?.close()
-      await connectGateway()
+      await wsClient.reconnectNow()
       const explicitTarget = parsed.searchParams.get('target') ?? undefined
       await focusOrOpenSiteTab(site, explicitTarget, true)
       await chrome.tabs.remove(tabId).catch(() => undefined)
@@ -402,7 +210,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (pendingSession) {
       pendingSessionByTabId.delete(tabId)
       void chrome.tabs
-        .sendMessage(tabId, { type: 'bg:bind_session', targetSessionId: pendingSession })
+        .sendMessage(tabId, { type: MSG.BindSession, targetSessionId: pendingSession })
         .catch(() => undefined)
     }
   }
@@ -410,8 +218,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   pendingSessionByTabId.delete(tabId)
-  if (activeTabs.delete(tabId) && authenticated) {
-    void sendRequest('tab.unregister', { tabId }).catch(() => undefined)
+  if (activeTabs.delete(tabId) && wsClient.authenticated) {
+    void wsClient.request('tab.unregister', { tabId }).catch(() => undefined)
   }
 })
 
@@ -420,87 +228,71 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const msg = message as { type?: string; payload?: unknown }
   const tabId = sender.tab?.id
 
-  if (msg.type === 'content:tab.register' && tabId !== undefined) {
+  if (msg.type === MSG.TabRegister && tabId !== undefined) {
     const partial = msg.payload as Omit<TabInfo, 'tabId' | 'updatedAt'>
     const tab: Omit<TabInfo, 'updatedAt'> = { ...partial, tabId }
     activeTabs.set(tabId, tab)
-    if (authenticated) {
-      void sendRequest('tab.register', { tab }).catch(() => undefined)
+    if (wsClient.authenticated) {
+      void wsClient.request('tab.register', { tab }).catch(() => undefined)
     }
     const initialTargetSessionId = pendingSessionByTabId.get(tabId)
     if (initialTargetSessionId) pendingSessionByTabId.delete(tabId)
     sendResponse({
       ok: true,
       tabId,
-      connected: authenticated,
+      connected: wsClient.authenticated,
       ...(initialTargetSessionId ? { initialTargetSessionId } : {}),
     })
     return false
   }
 
-  if (msg.type === 'content:tab.state' && tabId !== undefined) {
+  if (msg.type === MSG.TabState && tabId !== undefined) {
     const ev = msg.payload as Omit<TabStateEvent, 'tabId'>
     const existing = activeTabs.get(tabId)
     if (existing) {
       activeTabs.set(tabId, { ...existing, status: ev.status })
     }
-    if (authenticated) {
-      sendFrame({ kind: 'event', topic: 'tab.state', payload: { ...ev, tabId } })
+    if (wsClient.authenticated) {
+      wsClient.notify('tab.state', { ...ev, tabId })
     }
     sendResponse({ ok: true })
     return false
   }
 
-  if (msg.type === 'content:tools.list' && tabId !== undefined) {
+  if (msg.type === MSG.ToolsList && tabId !== undefined) {
     const params = { ...(msg.payload as Omit<ToolsListParams, 'tabId'>), tabId }
-    void (authenticated ? Promise.resolve(true) : connectGateway())
-      .then(() => sendRequest<ToolsListParams, ToolsListResult>('tools.list', params))
+    void (wsClient.authenticated ? Promise.resolve(true) : wsClient.connect())
+      .then(() => wsClient.request<ToolsListResult>('tools.list', params))
       .then((res) => sendResponse({ ok: true, result: res }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
     return true
   }
 
-  if (msg.type === 'content:tools.call' && tabId !== undefined) {
+  if (msg.type === MSG.ToolsCall && tabId !== undefined) {
     const params = { ...(msg.payload as Omit<ToolCallParams, 'tabId'>), tabId }
     const keepalive = setInterval(() => {
       void chrome.storage.local.get('__dsh_keepalive').catch(() => undefined)
     }, 20_000)
-    void (authenticated ? Promise.resolve(true) : connectGateway())
-      .then(() => sendRequest<ToolCallParams, ToolCallResult>('tools.call', params))
+    void (wsClient.authenticated ? Promise.resolve(true) : wsClient.connect())
+      .then(() => wsClient.request<ToolCallResult>('tools.call', params))
       .then((res) => sendResponse({ ok: true, result: res }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
       .finally(() => clearInterval(keepalive))
     return true
   }
 
-  if (msg.type === 'content:tools.abort') {
+  if (msg.type === MSG.ToolsAbort) {
     const params = msg.payload as ToolAbortParams
-    void sendRequest('tools.abort', params)
+    void wsClient.request('tools.abort', params)
       .then((res) => sendResponse({ ok: true, result: res }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
     return true
   }
 
-  if (msg.type === 'content:reconnect') {
+  if (msg.type === MSG.Reconnect) {
     // Manual reconnect requested from the floating bar's status dot: tear down
-    // any existing socket (its close handler is neutralised by nulling socket
-    // first) and hand control back to connectGateway for a fresh handshake.
-    const oldSocket = socket
-    socket = null
-    authenticated = false
-    connectPromise = null
-    stopHeartbeat()
-    if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
-    }
-    try {
-      oldSocket?.close()
-    } catch {
-      // ignore
-    }
-    broadcastConnectionState(false)
-    void connectGateway()
+    // any existing socket and hand control back to the client for a fresh handshake.
+    void wsClient.reconnectNow()
       .then((ok) => sendResponse({ ok }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
     return true
@@ -512,9 +304,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 chrome.alarms.create('dsh-ws-keepalive', { periodInMinutes: 1 })
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'dsh-ws-keepalive') {
-    void connectGateway()
+    void wsClient.connect()
   }
 })
 
 void scanExistingHandshakeTabs()
-void connectGateway()
+void wsClient.connect()

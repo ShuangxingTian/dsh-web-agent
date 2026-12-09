@@ -1,0 +1,399 @@
+/**
+ * Direction-A tool execution loop for the content script: watch for tool-call
+ * blocks in webpage-AI output, gate them by tool group + permission mode,
+ * execute through the bridge RPC, then format results back into the page
+ * (deferred via pending-replies while the user is still typing).
+ *
+ * Fully dependency-injected (adapter / rpc / ui / pathname / clock / sleep)
+ * so the loop is unit-testable under plain Node with fakes — no DOM or
+ * chrome.* access happens in this module.
+ */
+
+import type {
+  SiteId,
+  TabStatus,
+  ToolAbortParams,
+  ToolAttachment,
+  ToolCallParams,
+  ToolCallResult,
+} from '@dsh-web-agent/protocol'
+import type { LatestResponseSnapshot } from '../adapters/types.js'
+import type { ToolsCallResponse } from '../shared/messages.js'
+import { formatToolResultsForWeb, parseToolCallsFromText, type ParsedWebToolCall } from './tool-parser.js'
+import { mergeReplyTexts, shouldDeferReply, splitFlushable } from './pending-replies.js'
+import { groupBlockReason, shouldAutoApprove, type PermissionMode, type ToolGroup } from './tool-policy.js'
+
+export type ToolRunnerStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
+
+/** Structural subset of SiteAdapter the runner needs (DOM-free fakeable). */
+export interface ToolRunnerAdapter {
+  readonly id: SiteId
+  fillPrompt(text: string): Promise<void>
+  submit(): Promise<void>
+  getInputText?(): string
+  attachFiles?(files: File[]): Promise<boolean>
+  readLatestResponse(): LatestResponseSnapshot | null
+  isLoggedIn(): boolean
+}
+
+/** Bridge RPC surface (implemented over chrome.runtime in the entry). */
+export interface ToolRunnerRpc {
+  callTool(params: Omit<ToolCallParams, 'tabId'>): Promise<ToolsCallResponse>
+  abortTool(params: ToolAbortParams): Promise<unknown>
+}
+
+/** Floating-bar surface the runner reports through. */
+export interface ToolRunnerUi {
+  getPermissionMode(): PermissionMode
+  getEnabledGroups(): Record<ToolGroup, boolean>
+  setStatus(text: string, level?: ToolRunnerStatusLevel, recordLog?: boolean): void
+  appendLog(text: string, level?: ToolRunnerStatusLevel): void
+  setExecuting(executing: boolean): void
+  setConnected(connected: boolean): void
+  setPendingReplyCount(count: number): void
+  showPendingApproval(items: readonly { readonly name: string; readonly purpose?: string }[]): void
+  hidePendingApproval(): void
+}
+
+export interface ToolRunnerDeps {
+  readonly adapter: ToolRunnerAdapter
+  readonly rpc: ToolRunnerRpc
+  readonly ui: ToolRunnerUi
+  /** Current per-tab DSH session binding ('' = auto-follow active session). */
+  readonly getTargetSessionId: () => string
+  /** Current chat pathname, for anti-crosstalk checks. */
+  readonly getPathname: () => string
+  readonly reportState: (status: TabStatus) => void
+  readonly sleep?: (ms: number) => Promise<void>
+  readonly now?: () => number
+}
+
+/** One deferred tool-result reply parked while the user is still typing. */
+interface PendingReply {
+  readonly formattedText: string
+  readonly attachments: readonly ToolAttachment[]
+  readonly originPathname: string
+}
+
+const STABLE_WINDOW_MS = 800
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function base64ToFile(attachment: ToolAttachment): File {
+  const binary = atob(attachment.base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return new File([bytes], attachment.name, { type: attachment.mimeType })
+}
+
+const SUMMARY_KEYS = [
+  'path',
+  'file_path',
+  'command',
+  'cmd',
+  'task',
+  'query',
+  'pattern',
+  'url',
+  'title',
+  'name',
+  'text',
+  'message',
+  'description',
+  'glob',
+  'id',
+] as const
+
+/** Collapse whitespace and truncate to `max` characters with an ellipsis. */
+function truncateText(value: unknown, max: number): string {
+  const text = String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > max ? text.slice(0, max) + '…' : text
+}
+
+/** A short human summary for a tool call: purpose first, else a key argument. */
+function summarizeCall(call: ParsedWebToolCall): string {
+  if (call.purpose && call.purpose.trim()) return truncateText(call.purpose, 50)
+  const args = (call.arguments ?? {}) as Record<string, unknown>
+  for (const key of SUMMARY_KEYS) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim()) return truncateText(value, 50)
+    if (Array.isArray(value) && value.length > 0) return truncateText(value.join(', '), 50)
+  }
+  const json = JSON.stringify(args)
+  if (json && json !== '{}') return truncateText(json, 50)
+  return '（无参数）'
+}
+
+function formatElapsed(ms: number): string {
+  if (ms < 1000) return ms + 'ms'
+  return (ms / 1000).toFixed(1) + 's'
+}
+
+export class ToolRunner {
+  private activeCallId: string | null = null
+  private abortRequested = false
+  private running = false
+  private pendingCalls: ParsedWebToolCall[] | null = null
+  private lastObservedKey = ''
+  private lastObservedAt = 0
+  private readonly processedKeys = new Set<string>()
+  private readonly pendingReplies: PendingReply[] = []
+  private preexistingMessageId = ''
+
+  private readonly adapter: ToolRunnerAdapter
+  private readonly rpc: ToolRunnerRpc
+  private readonly ui: ToolRunnerUi
+  private readonly sleep: (ms: number) => Promise<void>
+  private readonly now: () => number
+
+  constructor(private readonly deps: ToolRunnerDeps) {
+    this.adapter = deps.adapter
+    this.rpc = deps.rpc
+    this.ui = deps.ui
+    this.sleep = deps.sleep ?? defaultSleep
+    this.now = deps.now ?? Date.now
+  }
+
+  /** True while a call batch is executing or waiting for approval. */
+  get busy(): boolean {
+    return this.running || this.pendingCalls !== null
+  }
+
+  /**
+   * Treat the message already on screen as pre-existing so a page refresh does
+   * not replay historical tool blocks or fire stale tool calls.
+   */
+  primeInitial(snapshot: LatestResponseSnapshot | null): void {
+    if (!snapshot) return
+    this.preexistingMessageId = snapshot.messageId
+    const initialKey = `${snapshot.messageId}:${snapshot.text.length}:${snapshot.text.slice(-64)}`
+    this.lastObservedKey = initialKey
+    this.lastObservedAt = this.now()
+    this.processedKeys.add(initialKey)
+  }
+
+  /** One watcher tick: detect a completed assistant message with tool calls. */
+  pollOnce(): void {
+    if (this.running || this.pendingCalls !== null) {
+      return
+    }
+    const snap = this.adapter.readLatestResponse()
+    if (!snap || !snap.text) return
+    if (snap.messageId === this.preexistingMessageId) return
+    const key = `${snap.messageId}:${snap.text.length}:${snap.text.slice(-64)}`
+    if (key !== this.lastObservedKey) {
+      this.lastObservedKey = key
+      this.lastObservedAt = this.now()
+      return
+    }
+    if (!snap.isComplete || this.now() - this.lastObservedAt < STABLE_WINDOW_MS) return
+    if (this.processedKeys.has(key)) return
+
+    const calls = parseToolCallsFromText(snap.text)
+    if (calls.length === 0) return
+    this.processedKeys.add(key)
+
+    const mode = this.ui.getPermissionMode()
+    const allAuto = calls.every((c) => shouldAutoApprove(mode, c.name, c.arguments))
+    if (allAuto) {
+      void this.executeCalls(calls)
+    } else {
+      this.pendingCalls = calls
+      this.ui.showPendingApproval(calls.map((c) => ({ name: c.name, purpose: c.purpose })))
+      this.ui.setStatus(`等待确认（${calls.length} 个工具）`, 'warn')
+    }
+  }
+
+  /** Approve the pending batch (floating-bar callback). */
+  approvePending(): void {
+    if (this.pendingCalls) {
+      void this.executeCalls(this.pendingCalls)
+    }
+  }
+
+  /** Drop the pending batch without executing (floating-bar callback). */
+  dismissPending(): void {
+    this.pendingCalls = null
+    this.ui.hidePendingApproval()
+    this.ui.setStatus('已跳过本次调用', 'idle')
+  }
+
+  /** Interrupt the in-flight call, if any (floating-bar callback). */
+  interruptActive(): void {
+    const callId = this.activeCallId
+    if (!callId) {
+      this.ui.setStatus('当前没有可中断的调用', 'warn')
+      return
+    }
+    this.abortRequested = true
+    this.ui.setStatus('正在中断工具执行...', 'warn', false)
+    const targetSessionId = this.deps.getTargetSessionId()
+    void this.rpc
+      .abortTool({ callId, ...(targetSessionId ? { targetSessionId } : {}) })
+      .catch(() => undefined)
+  }
+
+  /** Deliver parked replies once the input box is free (floating-bar callback). */
+  async flushPendingReplies(): Promise<void> {
+    if (this.pendingReplies.length === 0) return
+    if (shouldDeferReply(this.adapter.getInputText?.() ?? '')) {
+      this.ui.appendLog('请先发送或清空输入框中的内容后再点待回填', 'warn')
+      this.ui.setStatus('输入框仍有内容，暂不能回填', 'warn', false)
+      return
+    }
+    const currentPath = this.deps.getPathname()
+    const { eligible, dropped } = splitFlushable(this.pendingReplies, currentPath)
+    this.pendingReplies.length = 0
+    this.ui.setPendingReplyCount(0)
+    if (dropped > 0) this.ui.appendLog('⚠ 已切换对话，丢弃 ' + dropped + ' 条暂存回填', 'warn')
+    if (eligible.length === 0) return
+    const mergedText = mergeReplyTexts(eligible.map((r) => r.formattedText))
+    const mergedAttachments = eligible.reduce<ToolAttachment[]>((acc, r) => acc.concat(r.attachments), [])
+    await this.deliverReply(mergedText, mergedAttachments, currentPath)
+  }
+
+  private async deliverReply(
+    formattedText: string,
+    attachments: readonly ToolAttachment[],
+    sourcePathname: string,
+  ): Promise<boolean> {
+    if (this.deps.getPathname() !== sourcePathname) {
+      this.ui.appendLog('⚠ 检测到已切换对话，已中止结果回填', 'warn')
+      this.ui.setStatus('已切换对话，回填中止', 'warn', false)
+      return false
+    }
+    if (attachments.length > 0) {
+      if (this.adapter.attachFiles) {
+        try {
+          const files = attachments.map(base64ToFile)
+          const attached = await this.adapter.attachFiles(files)
+          if (attached) this.ui.appendLog('📎 已附加 ' + attachments.map((a) => a.name).join('、'), 'idle')
+          else this.ui.appendLog('📎 附件附加失败（未找到上传入口）', 'warn')
+          await this.sleep(600)
+        } catch (err) {
+          this.ui.appendLog('📎 附件附加失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
+        }
+      } else {
+        this.ui.appendLog('📎 当前站点不支持附件上传', 'warn')
+      }
+    }
+    await this.adapter.fillPrompt(formattedText)
+    await this.sleep(500)
+    await this.adapter.submit()
+    this.ui.setStatus('已回填工具结果', 'idle', false)
+    return true
+  }
+
+  /** Execute a batch of parsed calls in order, then reply into the chat. */
+  async executeCalls(calls: readonly ParsedWebToolCall[]): Promise<void> {
+    if (this.running || calls.length === 0) return
+    this.running = true
+    const originPathname = this.deps.getPathname()
+    const targetSessionId = this.deps.getTargetSessionId()
+    this.ui.hidePendingApproval()
+    this.deps.reportState('busy')
+
+    try {
+      const results: ToolCallResult[] = []
+      const collectedAttachments: ToolAttachment[] = []
+      const groups = this.ui.getEnabledGroups()
+      let aborted = false
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i]
+        const callId = `web-${this.now()}-${i}`
+        const startedAt = this.now()
+        const blockReason = groupBlockReason(call.name, call.arguments, groups)
+        if (blockReason) {
+          this.ui.appendLog(`⛔ ${call.name}：${blockReason}`, 'warn')
+          results.push({ callId, content: blockReason, isError: true })
+          continue
+        }
+        this.activeCallId = callId
+        // Start log + top status: "name：summary" (busy). No aggregate "N tools" line.
+        this.ui.setStatus(`${call.name}：${summarizeCall(call)}`, 'busy')
+        this.ui.setExecuting(true)
+        const res = await this.rpc.callTool({
+          callId,
+          name: call.name,
+          args: call.arguments,
+          siteId: this.adapter.id,
+          ...(targetSessionId ? { targetSessionId } : {}),
+        })
+        this.ui.setExecuting(false)
+        this.activeCallId = null
+        const elapsed = formatElapsed(this.now() - startedAt)
+        const result: ToolCallResult | undefined = res.ok ? res.result : undefined
+        const failed = !result || Boolean(result.isError)
+        if (result) {
+          if (!result.isError) this.ui.setConnected(true)
+          results.push(result)
+        } else if (!res.ok) {
+          if (res.error?.includes('WebSocket not connected')) this.ui.setConnected(false)
+          results.push({
+            callId,
+            content: res.error ?? 'Bridge call failed',
+            isError: true,
+          })
+        }
+
+        // Attachments are delivered together with the reply (deferred when the
+        // user is still typing), never attached mid-loop.
+        const callAttachments = result?.attachments
+        if (callAttachments && callAttachments.length > 0) {
+          for (const attachment of callAttachments) collectedAttachments.push(attachment)
+        }
+
+        if (this.abortRequested) {
+          this.ui.appendLog(`已中断 ${call.name}（${elapsed}）`, 'warn')
+          aborted = true
+          break
+        }
+        if (failed) {
+          const rawErr = result ? result.content : !res.ok ? res.error : '未知错误'
+          this.ui.appendLog(`✗ ${call.name}（${elapsed}）：${truncateText(rawErr, 50)}`, 'error')
+        } else {
+          this.ui.appendLog(`✓ ${call.name}（${elapsed}）`, 'idle')
+        }
+      }
+
+      if (aborted) {
+        this.ui.setStatus('已中断', 'warn', false)
+        return
+      }
+
+      // Anti-crosstalk: if the user switched conversations mid-flight, never
+      // inject the stale result into a different chat.
+      if (this.deps.getPathname() !== originPathname) {
+        this.ui.appendLog('⚠ 检测到已切换对话，已中止结果回填', 'warn')
+        this.ui.setStatus('已切换对话，回填中止', 'warn', false)
+        return
+      }
+
+      const reply = formatToolResultsForWeb(results)
+      // Defer when the user is still typing: never touch the input or send.
+      const inputText = this.adapter.getInputText?.() ?? ''
+      if (shouldDeferReply(inputText)) {
+        this.pendingReplies.push({ formattedText: reply, attachments: collectedAttachments, originPathname })
+        this.ui.setPendingReplyCount(this.pendingReplies.length)
+        this.ui.appendLog('输入框非空，已暂存工具回填（点「待回填」发送）', 'warn')
+        this.ui.setStatus('已暂存工具回填（待回填）', 'warn', false)
+        return
+      }
+
+      await this.deliverReply(reply, collectedAttachments, originPathname)
+    } catch (err) {
+      this.ui.setStatus(err instanceof Error ? err.message : '工具执行出错', 'error')
+    } finally {
+      this.running = false
+      this.pendingCalls = null
+      this.abortRequested = false
+      this.activeCallId = null
+      this.ui.setExecuting(false)
+      this.deps.reportState(this.adapter.isLoggedIn() ? 'idle' : 'logged_out')
+    }
+  }
+}
