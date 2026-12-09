@@ -11,13 +11,39 @@ window.__ModuleLoader__.load({
     const WEB_AI_KIND = 'web-ai';
     const COMMAND_ID = 'webAi.open';
     const DEFAULT_API_BASE = 'http://127.0.0.1:18765';
+    const DISMISS_KEY = 'dsh_web_agent_dismissed_sessions';
 
-    const SITES = [
-      { id: 'gemini', name: 'Google Gemini', subtitle: 'gemini.google.com', accent: '#4285f4' },
-      { id: 'chatgpt', name: 'ChatGPT', subtitle: 'chatgpt.com', accent: '#10a37f' },
-      { id: 'deepseek', name: 'DeepSeek', subtitle: 'chat.deepseek.com', accent: '#4d6bfe' },
-      { id: 'claude', name: 'Claude', subtitle: 'claude.ai', accent: '#d97757' },
+    const PLATFORMS = [
+      { id: 'gemini', name: 'Gemini' },
+      { id: 'chatgpt', name: 'ChatGPT' },
+      { id: 'deepseek', name: 'DeepSeek' },
     ];
+
+    function platformName(id) {
+      if (!id) return '';
+      const found = PLATFORMS.find((p) => p.id === id);
+      if (found) return found.name;
+      return id.charAt(0).toUpperCase() + id.slice(1);
+    }
+
+    function loadDismissed() {
+      try {
+        const raw = localStorage.getItem(DISMISS_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+
+    function saveDismissed(map) {
+      try {
+        localStorage.setItem(DISMISS_KEY, JSON.stringify(map));
+      } catch {
+        // storage unavailable
+      }
+    }
 
     function WebAiGuideIcon(props) {
       const size = (props && props.size) || 20;
@@ -54,18 +80,37 @@ window.__ModuleLoader__.load({
     function WebAiPanel() {
       const [status, setStatus] = useState(null);
       const [loading, setLoading] = useState(true);
-      const [launchingSite, setLaunchingSite] = useState(null);
-      const [launchingSessionId, setLaunchingSessionId] = useState(null);
-      const [notice, setNotice] = useState(null);
+      const [launchingKey, setLaunchingKey] = useState(null);
       const [error, setError] = useState(null);
+      const [openMenu, setOpenMenu] = useState(null);
+      const [dismissed, setDismissed] = useState(loadDismissed);
 
       const fetchStatus = useCallback(async () => {
         try {
-          const res = await fetch(`${DEFAULT_API_BASE}/api/status`, { cache: 'no-store' });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const res = await fetch(DEFAULT_API_BASE + '/api/status', { cache: 'no-store' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
           setStatus(data);
           setError(null);
+          setDismissed((prev) => {
+            const next = Object.assign({}, prev);
+            let changed = false;
+            const list = (data && data.sessions) || [];
+            for (let i = 0; i < list.length; i += 1) {
+              const s = list[i];
+              if (next[s.sessionId] === undefined) continue;
+              const seq = typeof s.seq === 'number' ? s.seq : 0;
+              if (s.status === 'running' || seq > next[s.sessionId]) {
+                delete next[s.sessionId];
+                changed = true;
+              }
+            }
+            if (changed) {
+              saveDismissed(next);
+              return next;
+            }
+            return prev;
+          });
         } catch (err) {
           setStatus(null);
           setError(err instanceof Error ? err.message : '无法连接本地网关 (127.0.0.1:18765)');
@@ -82,88 +127,233 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer);
       }, [fetchStatus]);
 
-      const handleLaunch = useCallback(
-        async (siteId, siteName) => {
-          setLaunchingSite(siteId);
-          setNotice(null);
+      const handleLaunchSession = useCallback(
+        async (siteId, sessionId) => {
+          setLaunchingKey(sessionId + ':' + siteId);
           setError(null);
           try {
-            const res = await fetch(`${DEFAULT_API_BASE}/api/launch`, {
+            const res = await fetch(DEFAULT_API_BASE + '/api/launch', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ site: siteId, newTab: true, targetSessionId: sessionId }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+            setOpenMenu(null);
+            setTimeout(() => void fetchStatus(), 1200);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : '新开标签页失败');
+          } finally {
+            setLaunchingKey(null);
+          }
+        },
+        [fetchStatus],
+      );
+
+      const focusBoundTab = useCallback(
+        async (siteId) => {
+          setError(null);
+          try {
+            const res = await fetch(DEFAULT_API_BASE + '/api/launch', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ site: siteId }),
             });
             const data = await res.json();
-            if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-            setNotice(
-              data.status === 'reused'
-                ? `已聚焦/打开 ${siteName} 标签页`
-                : `已启动隔离 Edge 并开始配对 ${siteName}`,
-            );
-            setTimeout(() => void fetchStatus(), 1200);
+            if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+            setOpenMenu(null);
+            setTimeout(() => void fetchStatus(), 800);
           } catch (err) {
-            setError(err instanceof Error ? err.message : '启动失败');
-          } finally {
-            setLaunchingSite(null);
+            setError(err instanceof Error ? err.message : '聚焦标签页失败');
           }
         },
         [fetchStatus],
       );
 
-      const handleLaunchSession = useCallback(
-        async (sessionId) => {
-          setLaunchingSessionId(sessionId);
-          setNotice(null);
-          setError(null);
-          try {
-            const res = await fetch(`${DEFAULT_API_BASE}/api/launch`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ site: 'gemini', newTab: true, targetSessionId: sessionId }),
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-            setNotice('已为该会话新开 Gemini 标签页并自动绑定');
-            setTimeout(() => void fetchStatus(), 1200);
-          } catch (err) {
-            setError(err instanceof Error ? err.message : '新开标签页失败');
-          } finally {
-            setLaunchingSessionId(null);
-          }
-        },
-        [fetchStatus],
-      );
+      const dismissSession = useCallback((session) => {
+        setDismissed((prev) => {
+          const next = Object.assign({}, prev);
+          next[session.sessionId] = typeof session.seq === 'number' ? session.seq : 0;
+          saveDismissed(next);
+          return next;
+        });
+        setOpenMenu(null);
+      }, []);
 
       const connectedClients = (status && status.connectedClients) || [];
       const tabs = (status && status.tabs) || [];
-      const sessions = (status && status.sessions) || [];
+      const allSessions = (status && status.sessions) || [];
+      const dismissedMap = dismissed || {};
+      const sessions = allSessions.filter((s) => dismissedMap[s.sessionId] === undefined);
       const isConnected = connectedClients.length > 0;
       const gatewayUrl = (status && status.gatewayUrl) || 'ws://127.0.0.1:18765';
       const defaultSessionId = (status && status.defaultSessionId) || '';
-      const sessionById = new Map(sessions.map((s) => [s.sessionId, s]));
+      const sessionById = new Map(allSessions.map((s) => [s.sessionId, s]));
       const workspaceName = (cwd) => {
         if (!cwd) return '';
         const parts = String(cwd).replace(/\\/g, '/').split('/').filter(Boolean);
         return parts.length > 0 ? parts[parts.length - 1] : '';
-      };
-      const boundSessionIds = new Set(tabs.map((t) => t.boundSessionId).filter(Boolean));
-      const hasTabs = tabs.length > 0;
-      const sessionBadge = (sessionId) => {
-        if (hasTabs) {
-          return boundSessionIds.has(sessionId)
-            ? { text: '当前绑定', color: '#2ea043', bg: 'rgba(46,160,67,0.16)', border: '2px solid #2ea043' }
-            : null;
-        }
-        if (defaultSessionId && sessionId === defaultSessionId) {
-          return { text: '默认目标', color: '#6e7781', bg: 'rgba(128,128,128,0.16)', border: '1px dashed rgba(128,128,128,0.45)' };
-        }
-        return null;
       };
       const sessionLabel = (sessionId) => {
         const s = sessionById.get(sessionId);
         const title = (s && s.title) || sessionId || '(未绑定)';
         const ws = s ? workspaceName(s.cwd) : '';
         return ws ? title + '（' + ws + '）' : title;
+      };
+      const tabsForSession = (sessionId) => tabs.filter((t) => (t.boundSessionId || '') === sessionId);
+
+      const sessionRow = (session) => {
+        const bound = tabsForSession(session.sessionId);
+        const isLinked = bound.length > 0;
+        const primarySite = isLinked ? bound[0].siteId : '';
+        const label = isLinked
+          ? platformName(primarySite) + (bound.length > 1 ? ' +' + (bound.length - 1) : '')
+          : '未连接';
+        const isOpen = openMenu === session.sessionId;
+        const statusButton = h(
+          'button',
+          {
+            type: 'button',
+            title: isLinked ? '已连接，点击选择平台或操作' : '未连接，点击选择要启动的平台',
+            onClick: () => setOpenMenu(isOpen ? null : session.sessionId),
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              cursor: 'pointer',
+              border: '1px solid var(--color-border, rgba(128,128,128,0.3))',
+              borderRadius: '999px',
+              background: 'transparent',
+              color: 'inherit',
+              padding: '2px 8px',
+              fontSize: '11px',
+              whiteSpace: 'nowrap',
+            },
+          },
+          h('span', {
+            style: {
+              width: '7px',
+              height: '7px',
+              borderRadius: '50%',
+              background: isLinked ? '#2ea043' : '#f85149',
+              display: 'inline-block',
+              flex: '0 0 auto',
+            },
+          }),
+          h('span', null, label),
+          h('span', { style: { opacity: 0.6, fontSize: '9px' } }, '▾'),
+        );
+
+        const menuItems = [];
+        if (isLinked) {
+          menuItems.push(
+            h(
+              'button',
+              {
+                key: 'focus',
+                type: 'button',
+                onClick: () => void focusBoundTab(bound[0].siteId),
+                style: {
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  padding: '4px 8px',
+                  borderRadius: '6px',
+                  border: '1px solid transparent',
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontSize: '12px',
+                },
+              },
+              '聚焦已连标签页（' + platformName(bound[0].siteId) + '）',
+            ),
+          );
+        }
+        PLATFORMS.forEach((p) => {
+          const already = bound.some((t) => t.siteId === p.id);
+          menuItems.push(
+            h(
+              'button',
+              {
+                key: p.id,
+                type: 'button',
+                disabled: launchingKey !== null,
+                onClick: () => void handleLaunchSession(p.id, session.sessionId),
+                style: {
+                  textAlign: 'left',
+                  cursor: launchingKey !== null ? 'wait' : 'pointer',
+                  padding: '4px 8px',
+                  borderRadius: '6px',
+                  border: '1px solid transparent',
+                  background: launchingKey === session.sessionId + ':' + p.id ? 'var(--color-bg-secondary, rgba(128,128,128,0.08))' : 'transparent',
+                  color: 'inherit',
+                  fontSize: '12px',
+                },
+              },
+              p.name + (already ? '（已连）' : ''),
+            ),
+          );
+        });
+        menuItems.push(
+          h('div', { key: 'divider', style: { borderTop: '1px solid var(--color-border, rgba(128,128,128,0.2))', margin: '3px 0' } }),
+        );
+        menuItems.push(
+          h(
+            'button',
+            {
+              key: 'delete',
+              type: 'button',
+              title: '暂时从列表移除，直到该会话再次活跃时重新出现',
+              onClick: () => dismissSession(session),
+              style: {
+                textAlign: 'left',
+                cursor: 'pointer',
+                padding: '4px 8px',
+                borderRadius: '6px',
+                border: '1px solid transparent',
+                background: 'transparent',
+                color: '#f85149',
+                fontSize: '12px',
+              },
+            },
+            '删除',
+          ),
+        );
+
+        return h(
+          'div',
+          {
+            key: session.sessionId,
+            style: {
+              padding: '8px 10px',
+              borderRadius: '8px',
+              border: isLinked ? '1px solid rgba(46,160,67,0.45)' : '1px solid var(--color-border, rgba(128,128,128,0.2))',
+              background: 'var(--color-bg-secondary, rgba(128,128,128,0.04))',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '2px',
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
+              h(
+                'strong',
+                { style: { fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                session.title || session.sessionId,
+              ),
+              h(
+                'span',
+                { style: { fontSize: '11px', opacity: 0.65, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                session.cwd || '(未知工作区)',
+              ),
+            ),
+            statusButton,
+          ),
+          isOpen && h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px', paddingTop: '4px', borderTop: '1px dashed var(--color-border, rgba(128,128,128,0.18))' } }, ...menuItems),
+        );
       };
 
       return h(
@@ -179,17 +369,9 @@ window.__ModuleLoader__.load({
             color: 'var(--color-text-primary, inherit)',
           },
         },
-        // Header
         h(
           'div',
-          {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              marginBottom: '14px',
-            },
-          },
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' } },
           h(
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
@@ -214,7 +396,7 @@ window.__ModuleLoader__.load({
                   color: isConnected ? '#2ea043' : '#f85149',
                 },
               },
-              loading ? '检测中...' : isConnected ? `已连接 (${connectedClients.length})` : '未配对',
+              loading ? '检测中...' : isConnected ? '已连接 (' + connectedClients.length + ')' : '未配对',
             ),
           ),
           h(
@@ -235,38 +417,11 @@ window.__ModuleLoader__.load({
             '刷新',
           ),
         ),
-
-        // Gateway URL line
         h(
           'div',
-          {
-            style: {
-              fontSize: '12px',
-              opacity: 0.72,
-              marginBottom: '14px',
-              wordBreak: 'break-all',
-            },
-          },
-          `网关：${gatewayUrl}（默认使用 isolated-edge 隔离防冻结模式）`,
+          { style: { fontSize: '12px', opacity: 0.72, marginBottom: '14px', wordBreak: 'break-all' } },
+          '网关：' + gatewayUrl + '（默认使用 isolated-edge 隔离防冻结模式）',
         ),
-
-        // Notice / Error
-        notice &&
-          h(
-            'div',
-            {
-              style: {
-                marginBottom: '12px',
-                padding: '8px 10px',
-                borderRadius: '8px',
-                background: 'rgba(46,160,67,0.12)',
-                border: '1px solid rgba(46,160,67,0.35)',
-                color: '#2ea043',
-                fontSize: '12px',
-              },
-            },
-            notice,
-          ),
         error &&
           h(
             'div',
@@ -283,85 +438,10 @@ window.__ModuleLoader__.load({
             },
             error,
           ),
-
-        // Site buttons grid
         h(
           'div',
           { style: { fontSize: '12px', fontWeight: 600, opacity: 0.8, marginBottom: '8px' } },
-          '选择要启动或聚焦的网页 AI',
-        ),
-        h(
-          'div',
-          {
-            style: {
-              display: 'grid',
-              gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-              gap: '8px',
-              marginBottom: '18px',
-            },
-          },
-          ...SITES.map((site) => {
-            const hasTab = tabs.some((t) => t.siteId === site.id);
-            const isBusy = launchingSite === site.id;
-            return h(
-              'button',
-              {
-                key: site.id,
-                type: 'button',
-                disabled: launchingSite !== null,
-                onClick: () => void handleLaunch(site.id, site.name),
-                style: {
-                  textAlign: 'left',
-                  cursor: launchingSite !== null ? 'wait' : 'pointer',
-                  padding: '10px 12px',
-                  borderRadius: '10px',
-                  border: hasTab
-                    ? `1px solid ${site.accent}`
-                    : '1px solid var(--color-border, rgba(128,128,128,0.25))',
-                  background: 'var(--color-bg-secondary, rgba(128,128,128,0.06))',
-                  color: 'inherit',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '3px',
-                },
-              },
-              h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    fontWeight: 600,
-                    fontSize: '13px',
-                  },
-                },
-                h('span', null, isBusy ? '正在启动...' : site.name),
-                hasTab &&
-                  h(
-                    'span',
-                    {
-                      style: {
-                        fontSize: '10px',
-                        padding: '1px 5px',
-                        borderRadius: '999px',
-                        background: 'rgba(46,160,67,0.16)',
-                        color: '#2ea043',
-                      },
-                    },
-                    '已打开',
-                  ),
-              ),
-              h('span', { style: { fontSize: '11px', opacity: 0.65 } }, site.subtitle),
-            );
-          }),
-        ),
-
-        // Active DSH sessions (bindable from the webpage floating bar)
-        h(
-          'div',
-          { style: { fontSize: '12px', fontWeight: 600, opacity: 0.8, marginBottom: '8px' } },
-          `活跃 DSH 会话 (${sessions.length})`,
+          '活跃 DSH 会话 (' + sessions.length + ')',
         ),
         sessions.length === 0
           ? h(
@@ -381,102 +461,12 @@ window.__ModuleLoader__.load({
           : h(
               'div',
               { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '16px' } },
-              ...sessions.map((session) => {
-                const badge = sessionBadge(session.sessionId)
-                return h(
-                  'div',
-                  {
-                    key: session.sessionId,
-                    style: {
-                      padding: '8px 10px',
-                      borderRadius: '8px',
-                      border: badge ? badge.border : '1px solid var(--color-border, rgba(128,128,128,0.2))',
-                      background: 'var(--color-bg-secondary, rgba(128,128,128,0.04))',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '2px',
-                    },
-                  },
-                  h(
-                    'div',
-                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
-                    h(
-                      'div',
-                      { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
-                      h(
-                        'strong',
-                        { style: { fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                        session.title || session.sessionId,
-                      ),
-                      badge &&
-                        h(
-                          'span',
-                          {
-                            style: {
-                              flex: '0 0 auto',
-                              fontSize: '10px',
-                              padding: '1px 6px',
-                              borderRadius: '999px',
-                              background: badge.bg,
-                              color: badge.color,
-                              whiteSpace: 'nowrap',
-                            },
-                          },
-                          badge.text,
-                        ),
-                    ),
-                    h(
-                      'div',
-                      { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto' } },
-                      h(
-                        'span',
-                        { style: { fontSize: '11px', color: session.status === 'running' ? '#d29922' : '#2ea043' } },
-                        session.status || 'idle',
-                      ),
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          disabled: launchingSessionId !== null,
-                          title: '为该会话新开 Gemini 标签页并自动绑定',
-                          onClick: () => void handleLaunchSession(session.sessionId),
-                          style: {
-                            cursor: launchingSessionId !== null ? 'wait' : 'pointer',
-                            fontSize: '10px',
-                            padding: '1px 6px',
-                            borderRadius: '999px',
-                            border: '1px solid rgba(66,133,244,0.5)',
-                            background: 'rgba(66,133,244,0.12)',
-                            color: '#4285f4',
-                            whiteSpace: 'nowrap',
-                          },
-                        },
-                        launchingSessionId === session.sessionId ? '…' : '+ Gemini',
-                      ),
-                    ),
-                  ),
-                  h(
-                    'div',
-                    {
-                      style: {
-                        fontSize: '11px',
-                        opacity: 0.65,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      },
-                    },
-                    session.cwd || '(未知工作区)',
-                  ),
-                )
-              }),
+              ...sessions.map((session) => sessionRow(session)),
             ),
-
-        // Active tabs list
         h(
           'div',
           { style: { fontSize: '12px', fontWeight: 600, opacity: 0.8, marginBottom: '8px' } },
-          `已注册标签页 (${tabs.length})`,
+          '已注册标签页 (' + tabs.length + ')',
         ),
         tabs.length === 0
           ? h(
@@ -490,7 +480,7 @@ window.__ModuleLoader__.load({
                   fontSize: '12px',
                 },
               },
-              '暂无已连接的网页标签页。点击上方任意站点即可自动拉起隔离浏览器并完成配对。',
+              '暂无已连接的网页标签页。',
             )
           : h(
               'div',
@@ -499,7 +489,7 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   {
-                    key: `${tab.siteId}-${tab.tabId}`,
+                    key: tab.siteId + '-' + tab.tabId,
                     style: {
                       padding: '8px 10px',
                       borderRadius: '8px',
@@ -516,39 +506,18 @@ window.__ModuleLoader__.load({
                     h('strong', { style: { fontSize: '12px', textTransform: 'capitalize' } }, tab.siteId),
                     h(
                       'span',
-                      {
-                        style: {
-                          fontSize: '11px',
-                          color: tab.status === 'idle' ? '#2ea043' : '#d29922',
-                        },
-                      },
+                      { style: { fontSize: '11px', color: tab.status === 'idle' ? '#2ea043' : '#d29922' } },
                       tab.status,
                     ),
                   ),
                   h(
                     'div',
-                    {
-                      style: {
-                        fontSize: '11px',
-                        opacity: 0.65,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      },
-                    },
+                    { style: { fontSize: '11px', opacity: 0.65, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
                     tab.url,
                   ),
                   h(
                     'div',
-                    {
-                      style: {
-                        fontSize: '11px',
-                        color: '#2ea043',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      },
-                    },
+                    { style: { fontSize: '11px', color: '#2ea043', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
                     '绑定会话：' + sessionLabel(tab.boundSessionId || defaultSessionId),
                   ),
                 ),
@@ -603,7 +572,7 @@ window.__ModuleLoader__.load({
               commandId: COMMAND_ID,
               order: 40,
               title: () => 'Web Agent',
-              description: () => '一键启动并连接 Gemini / ChatGPT / DeepSeek / Claude',
+              description: () => '按会话一键启动并连接 Gemini / ChatGPT / DeepSeek',
               icon: WebAiGuideIcon,
             },
           ],

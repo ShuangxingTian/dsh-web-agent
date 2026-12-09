@@ -1027,6 +1027,8 @@ test('/api/status exposes defaultSessionId and per-tab boundSessionId', async ()
     assert.ok(tab)
     assert.equal(tab.boundSessionId, 'sess-2', 'tab records the last bound targetSessionId')
     assert.ok((status.sessions || []).some((s) => s.sessionId === 'sess-2' && s.cwd === 'D:/two'))
+    const sess2 = (status.sessions || []).find((s) => s.sessionId === 'sess-2')
+    assert.equal(sess2.seq, 6, 'sessions[] must include the durable session seq')
     ext.close()
   } finally {
     await harness.cleanup()

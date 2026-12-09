@@ -154,6 +154,8 @@ export interface SessionSummary {
   readonly title?: string
   readonly cwd?: string
   readonly status?: string
+  /** Durable session log seq; grows as the session becomes active again. */
+  readonly seq?: number
 }
 
 export interface ToolsListParams {

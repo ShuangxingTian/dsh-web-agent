@@ -173,7 +173,7 @@ function listRootAgents(ctx: CordisLikeContext): readonly DshAgent[] {
 function summarizeSessions(ctx: CordisLikeContext): SessionSummary[] {
   const titleSvc = ctx.get?.('sessionTitle') as DshSessionTitleService | undefined
   return listRootAgents(ctx).map((agent) => {
-    const summary: { sessionId: string; title?: string; cwd?: string; status?: string } = { sessionId: agent.id }
+    const summary: { sessionId: string; title?: string; cwd?: string; status?: string; seq?: number } = { sessionId: agent.id }
     let title: string | undefined
     try {
       const t = titleSvc?.get(agent.session)?.title
@@ -185,6 +185,7 @@ function summarizeSessions(ctx: CordisLikeContext): SessionSummary[] {
     const cwd = agent.session?.header?.cwd
     if (cwd !== undefined) summary.cwd = cwd
     if (agent.status !== undefined) summary.status = agent.status
+    if (typeof agent.session?.seq === 'number') summary.seq = agent.session.seq
     return summary
   })
 }
