@@ -1144,3 +1144,181 @@ test('/api/launch newTab=true requests a new tab and forwards targetSessionId', 
     await harness.cleanup()
   }
 })
+
+// ---------------------------------------------------------------------------
+// 24. dsh_delegate_cancel really aborts the host Agent (agent.cancel) for
+//     session mode and waits until it leaves 'running'.
+// ---------------------------------------------------------------------------
+test('dsh_delegate_cancel aborts the real session Agent via agent.cancel', async () => {
+  const cancelCalls = []
+  let idleResolve
+  const idlePromise = new Promise((resolve) => { idleResolve = resolve })
+  const agent = {
+    id: 'sess-cancel',
+    status: 'idle',
+    session: { id: 'sess-cancel', header: { cwd: 'D:/c' } },
+    followup() { agent.status = 'running' },
+    whenIdle() { return idlePromise },
+    cancel(cause, options) {
+      cancelCalls.push({ cause, options })
+      agent.status = 'idle'
+      idleResolve()
+    },
+  }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-cancel' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const start = await ext.sendReq('tools.call', { callId: 's1', name: 'dsh_delegate', args: { task: 'long session', async: true }, siteId: 'gemini', tabId: 42 })
+    const jobId = JSON.parse(start.content).jobId
+    await sleep(50)
+    assert.equal(agent.status, 'running')
+    const cancelled = await ext.sendReq('tools.call', { callId: 'c1', name: 'dsh_delegate_cancel', args: { job_id: jobId }, siteId: 'gemini', tabId: 42 })
+    assert.equal(cancelled.isError, false, String(cancelled.content))
+    assert.equal(JSON.parse(cancelled.content).status, 'cancelled')
+    assert.equal(cancelCalls.length, 1)
+    assert.equal(cancelCalls[0].cause.kind, 'user')
+    assert.equal(cancelCalls[0].options.keepInbox, true)
+    assert.equal(agent.status, 'idle')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 25. No host abort API => cancel must NOT fake success.
+// ---------------------------------------------------------------------------
+test('dsh_delegate_cancel reports CANCEL_FAILED when the Agent has no abort API', async () => {
+  const agent = {
+    id: 'sess-nocancel',
+    status: 'idle',
+    session: { id: 'sess-nocancel', header: { cwd: 'D:/c' } },
+    followup() { agent.status = 'running' },
+    whenIdle() { return new Promise(() => {}) },
+  }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-nocancel' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const start = await ext.sendReq('tools.call', { callId: 's1', name: 'dsh_delegate', args: { task: 'x', async: true }, siteId: 'gemini', tabId: 42 })
+    const jobId = JSON.parse(start.content).jobId
+    await sleep(30)
+    const res = await ext.sendReq('tools.call', { callId: 'c1', name: 'dsh_delegate_cancel', args: { job_id: jobId }, siteId: 'gemini', tabId: 42 })
+    assert.equal(res.isError, true)
+    assert.match(String(res.content), /CANCEL_FAILED|NO_ABORT_API/)
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 26. Session mode on a running agent returns SESSION_BUSY immediately.
+// ---------------------------------------------------------------------------
+test('dsh_delegate session mode returns SESSION_BUSY when the agent is running', async () => {
+  const agent = {
+    id: 'sess-busy',
+    status: 'running',
+    session: { id: 'sess-busy', header: { cwd: 'D:/busy' } },
+    followup() {},
+    whenIdle() { return Promise.resolve() },
+  }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-busy' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const res = await ext.sendReq('tools.call', { callId: 's1', name: 'dsh_delegate', args: { task: 'do', mode: 'session' }, siteId: 'gemini', tabId: 42 })
+    assert.equal(res.isError, true)
+    assert.match(String(res.content), /^SESSION_BUSY:/)
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 27. isolated mode via installed startActivation API (delivery:'caller', dispose).
+// ---------------------------------------------------------------------------
+test('dsh_delegate isolated uses startActivation with delivery caller and disposes', async () => {
+  let spec = null
+  let disposed = 0
+  const subagentRunner = {
+    getProvider: (name) => (name === 'spawn' ? { name: 'spawn', inheritsParentContext: false } : undefined),
+    startActivation: async (s) => {
+      spec = s
+      return {
+        childId: 'child-act',
+        name: 'child-act',
+        result: Promise.resolve({ output: [{ type: 'text', text: 'ACT-OK' }], stopReason: 'completed' }),
+        dispose: async () => { disposed += 1 },
+      }
+    },
+  }
+  const agent = { id: 'sess-act', status: 'idle', session: { id: 'sess-act', header: { cwd: 'D:/a' } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent, subagentRunner })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-act' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const res = await ext.sendReq('tools.call', { callId: 'd1', name: 'dsh_delegate', args: { task: 'research', mode: 'isolated' }, siteId: 'gemini', tabId: 42 })
+    assert.equal(res.isError, false, String(res.content))
+    assert.match(String(res.content), /ACT-OK/)
+    assert.ok(spec)
+    assert.equal(spec.provider, 'spawn')
+    assert.equal(spec.delivery, 'caller')
+    assert.equal(spec.label, 'web-ai isolated')
+    assert.equal(disposed, 1)
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 28. isolated startActivation async job cancels and disposes.
+// ---------------------------------------------------------------------------
+test('dsh_delegate isolated startActivation async cancel disposes the activation', async () => {
+  let disposed = 0
+  const subagentRunner = {
+    getProvider: (name) => (name === 'spawn' ? { name: 'spawn', inheritsParentContext: false } : undefined),
+    startActivation: async (s) => ({
+      childId: 'child-act2',
+      name: 'child-act2',
+      result: new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ output: [{ type: 'text', text: 'LATE' }], stopReason: 'completed' }), 5000)
+        s.signal.addEventListener('abort', () => { clearTimeout(timer); resolve({ output: [], stopReason: 'aborted' }) }, { once: true })
+      }),
+      dispose: async () => { disposed += 1 },
+    }),
+  }
+  const agent = { id: 'sess-act2', status: 'idle', session: { id: 'sess-act2', header: { cwd: 'D:/a2' } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent, subagentRunner })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-act2' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const start = await ext.sendReq('tools.call', { callId: 'a1', name: 'dsh_delegate', args: { task: 'long isolated', mode: 'isolated', async: true }, siteId: 'gemini', tabId: 42 })
+    const jobId = JSON.parse(start.content).jobId
+    const cancelled = await ext.sendReq('tools.call', { callId: 'c1', name: 'dsh_delegate_cancel', args: { job_id: jobId }, siteId: 'gemini', tabId: 42 })
+    assert.equal(JSON.parse(cancelled.content).status, 'cancelled')
+    await sleep(150)
+    assert.ok(disposed >= 1, 'activation must be disposed on cancel')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})

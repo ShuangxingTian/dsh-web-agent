@@ -58,6 +58,8 @@ export interface DshAgent {
     readonly source: { readonly kind: string }
   }): void
   whenIdle?(): Promise<void>
+  /** Real DSH host cancellation (aborts the active turn/tool loop). */
+  cancel?(cause: { readonly kind: string; readonly reason?: string }, options?: { readonly keepInbox?: boolean }): void
 }
 
 export interface DshSubagentTreeWaiter {
@@ -93,6 +95,34 @@ export interface DshSubagentRunStartRequest {
   readonly agentOptions?: Record<string, unknown>
 }
 
+/** Spec for the installed 0.2.2-rc.5 `startActivation(spec)` API. */
+export interface DshSubagentActivationSpec {
+  readonly provider: string
+  readonly label: string
+  readonly prompt: readonly DshContentBlock[]
+  readonly parent: DshAgent
+  readonly signal: AbortSignal
+  readonly delivery: 'parent' | 'caller'
+  readonly name?: string
+  readonly cwd?: string
+  readonly maxDepth?: number
+  readonly agentOptions?: Record<string, unknown>
+}
+
+/** Activation handle returned by `startActivation(spec)`. */
+export interface DshSubagentActivation {
+  readonly childId: string
+  readonly name: string
+  readonly messageId?: string
+  readonly result: Promise<{
+    readonly output: readonly DshContentBlock[]
+    readonly structured?: unknown
+    readonly diagnostic?: string
+    readonly stopReason: string
+  }>
+  dispose(): Promise<void>
+}
+
 /**
  * The DSH-native subagents service (ctx.subagents) used by dsh_delegate
  * mode 'isolated' to derive a clean one-shot child Agent from the bound
@@ -103,6 +133,8 @@ export interface DshSubagentRunner extends DshSubagentTreeWaiter {
   list?(): readonly string[]
   getProvider?(name: string): DshSubagentRunnerProvider | undefined
   start?(name: string, request: DshSubagentRunStartRequest): Promise<DshSubagentRunnerRun>
+  /** Installed 0.2.2-rc.5 API: establish a managed child activation. */
+  startActivation?(spec: DshSubagentActivationSpec): Promise<DshSubagentActivation>
 }
 
 /** DSH session-title service (ctx.sessionTitle), used to surface session titles. */
@@ -528,6 +560,45 @@ function buildDelegationPrompt(rawTask: string, rawContext: string): string[] {
 }
 
 /**
+ * Really abort the host Agent's active turn/tool loop. Real DSH API is
+ * `agent.cancel({ kind: 'user' }, { keepInbox: true })`; then wait briefly for
+ * it to leave `running`. Returns ok:false (never fakes success) when the host
+ * exposes no cancel API or the abort times out.
+ */
+async function abortSessionAgent(
+  agent: DshAgent,
+  timeoutMs = 8000,
+): Promise<{ ok: boolean; message?: string }> {
+  if (agent.status !== 'running') return { ok: true }
+  if (typeof agent.cancel !== 'function') {
+    return { ok: false, message: 'NO_ABORT_API: this DSH Agent exposes no cancel()/abort API' }
+  }
+  try {
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
+  } catch (err) {
+    return { ok: false, message: 'ABORT_FAILED: ' + (err instanceof Error ? err.message : String(err)) }
+  }
+  const deadline = Date.now() + timeoutMs
+  while (agent.status === 'running' && Date.now() < deadline) {
+    if (typeof agent.whenIdle === 'function') {
+      const remaining = Math.max(1, deadline - Date.now())
+      try {
+        await Promise.race([
+          agent.whenIdle(),
+          new Promise<void>((resolve) => setTimeout(resolve, remaining)),
+        ])
+      } catch {
+        // keep polling status until deadline
+      }
+    } else {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    }
+  }
+  if (agent.status === 'running') return { ok: false, message: 'ABORT_TIMEOUT: agent stayed running after cancel()' }
+  return { ok: true }
+}
+
+/**
  * Isolated delegation: derive a clean one-shot child Agent from the bound
  * session via the DSH native subagents service, run it, return its final text,
  * and dispose it. Zero pollution to the bound (main) session.
@@ -540,17 +611,22 @@ async function executeIsolatedDelegation(
   signal: AbortSignal,
   exclude: readonly string[] | undefined,
 ): Promise<{ text: string; isError: boolean }> {
-  if (!subagents?.start) {
+  const canStart = typeof subagents?.startActivation === 'function' || typeof subagents?.start === 'function'
+  if (!subagents || !canStart) {
     return {
-      text: 'ISOLATED_UNAVAILABLE: DSH native subagents service is unavailable (resolved via ctx.subagents ?? ctx.get("subagents"); expected start(name, request)); use mode="session" instead.',
+      text: 'ISOLATED_UNAVAILABLE: DSH native subagents service is unavailable (resolved via ctx.subagents ?? ctx.get("subagents"); expected startActivation(spec) or start(name, request)); use mode="session" instead.',
       isError: true,
     }
   }
   const excluded = new Set(exclude ?? ['web-ai'])
-  const names = (subagents.list?.() ?? []).filter((name) => !excluded.has(name))
-  const provider = names.includes('spawn')
+  const listed = (subagents.list?.() ?? []).filter((name) => !excluded.has(name))
+  // 0.2.2-rc.5 has no list(); probe known in-process provider names instead.
+  const candidates = listed.length > 0
+    ? listed
+    : ['spawn', 'fork'].filter((name) => !excluded.has(name) && subagents.getProvider?.(name) !== undefined)
+  const provider = candidates.includes('spawn')
     ? 'spawn'
-    : (names.find((name) => subagents.getProvider?.(name)?.inheritsParentContext === false) ?? names[0])
+    : (candidates.find((name) => subagents.getProvider?.(name)?.inheritsParentContext === false) ?? candidates[0])
   if (!provider) {
     return {
       text: 'ISOLATED_UNAVAILABLE: no isolated subagent provider is registered (available: '
@@ -562,12 +638,28 @@ async function executeIsolatedDelegation(
   const promptText = buildDelegationPrompt(rawTask, rawContext).join('\n')
   let run: DshSubagentRunnerRun
   try {
-    run = await subagents.start(provider, {
-      parent: agent,
-      prompt: [{ type: 'text', text: promptText }],
-      signal,
-      label: 'web-ai isolated',
-    })
+    if (typeof subagents.startActivation === 'function') {
+      const activation = await subagents.startActivation({
+        provider,
+        label: 'web-ai isolated',
+        prompt: [{ type: 'text', text: promptText }],
+        parent: agent,
+        signal,
+        delivery: 'caller',
+      })
+      run = {
+        id: activation.childId,
+        result: activation.result,
+        dispose: async () => { await activation.dispose() },
+      }
+    } else {
+      run = await subagents.start!(provider, {
+        parent: agent,
+        prompt: [{ type: 'text', text: promptText }],
+        signal,
+        label: 'web-ai isolated',
+      })
+    }
   } catch (err) {
     return { text: 'ISOLATED_DELEGATE_FAILED: ' + (err instanceof Error ? err.message : String(err)), isError: true }
   }
@@ -695,6 +787,7 @@ interface ActiveCall {
   readonly controller: AbortController
   readonly clientId: string
   readonly sessionId?: string
+  cancelDelegate?: () => Promise<{ ok: boolean; message?: string }>
 }
 
 interface ContextSnapshot {
@@ -732,6 +825,10 @@ interface DelegateJob {
   readonly id: string
   readonly startedAt: number
   readonly controller: AbortController
+  readonly mode: 'session' | 'isolated'
+  readonly agent: DshAgent
+  readonly sessionId: string
+  cancelRequested: boolean
   status: 'running' | 'completed' | 'cancelled' | 'failed'
   text?: string
   isError?: boolean
@@ -889,7 +986,7 @@ export function attachToolBridge(
   // dsh_attach_file is a self-contained bridge tool; only an explicit deny hides it.
   const isAttachEnabled = (): boolean => !isDenied(DSH_ATTACH_FILE_TOOL_NAME)
 
-  const createDelegateJob = (): DelegateJob => {
+  const createDelegateJob = (agent: DshAgent, mode: 'session' | 'isolated'): DelegateJob => {
     let finish = (): void => {}
     const done = new Promise<void>((resolve) => {
       finish = resolve
@@ -898,6 +995,10 @@ export function attachToolBridge(
       id: 'job-' + randomUUID(),
       startedAt: Date.now(),
       controller: new AbortController(),
+      mode,
+      agent,
+      sessionId: agent.id,
+      cancelRequested: false,
       status: 'running',
       done,
       finish,
@@ -922,14 +1023,40 @@ export function attachToolBridge(
       })
       job.text = delegated.text
       job.isError = delegated.isError
-      job.status = job.controller.signal.aborted ? 'cancelled' : 'completed'
+      job.status = job.cancelRequested || job.controller.signal.aborted ? 'cancelled' : 'completed'
     } catch (err) {
       job.text = err instanceof Error ? err.message : String(err)
       job.isError = true
-      job.status = job.controller.signal.aborted ? 'cancelled' : 'failed'
+      job.status = job.cancelRequested || job.controller.signal.aborted ? 'cancelled' : 'failed'
     } finally {
       finishDelegateJob(job)
     }
+  }
+
+  /** True when another unfinished session-mode delegation already owns this session. */
+  const hasRunningSessionJob = (sessionId: string): boolean =>
+    [...delegateJobs.values()].some(
+      (job) => job.status === 'running' && job.mode === 'session' && job.sessionId === sessionId,
+    )
+
+  /** Really cancel one running delegate job (isolated: dispose child; session: host cancel). */
+  const cancelRunningJob = async (job: DelegateJob): Promise<{ ok: boolean; message?: string }> => {
+    if (job.status !== 'running') return { ok: true }
+    if (job.mode === 'isolated') {
+      job.cancelRequested = true
+      job.controller.abort(new Error('Cancelled by web AI'))
+      return { ok: true }
+    }
+    // session mode: abort the real host Agent turn/tool loop
+    const result = await abortSessionAgent(job.agent)
+    if (!result.ok) {
+      job.cancelRequested = false
+      return result
+    }
+    job.cancelRequested = true
+    // Unblock the waiting loop if it has not observed idle yet.
+    job.controller.abort(new Error('Cancelled by web AI'))
+    return { ok: true }
   }
 
   const waitForJob = async (job: DelegateJob, waitMs: number): Promise<void> => {
@@ -1353,9 +1480,22 @@ export function attachToolBridge(
             return { callId: params.callId, content: '未知 job_id: ' + jobId, isError: true }
           }
           if (job.status === 'running') {
-            job.controller.abort(new Error('Cancelled by web AI'))
-            job.status = 'cancelled'
-            finishDelegateJob(job)
+            const cancelled = await cancelRunningJob(job)
+            if (!cancelled.ok) {
+              return await finalizeResult(
+                params.callId,
+                'CANCEL_FAILED: ' + (cancelled.message ?? 'unable to cancel the underlying DSH session'),
+                true,
+              )
+            }
+            await waitForJob(job, 6000)
+            if (job.status === 'running') {
+              return await finalizeResult(
+                params.callId,
+                'CANCEL_TIMEOUT: abort was requested but the delegate job is still running',
+                true,
+              )
+            }
           }
           const elapsed = (job.finishedAt ?? Date.now()) - job.startedAt
           return await finalizeResult(
@@ -1366,14 +1506,27 @@ export function attachToolBridge(
         }
 
         if (isDelegateCall) {
+          const delegateMode = params.args?.mode === 'isolated' ? 'isolated' : 'session'
+          // Never silently queue a second session-mode delegation on a busy session.
+          if (delegateMode === 'session' && (agent.status === 'running' || hasRunningSessionJob(agent.id))) {
+            return await finalizeResult(
+              params.callId,
+              'SESSION_BUSY: 当前会话正在运行其他任务，无法再执行 session 模式委派。请等待其完成、先取消，或改用 mode="isolated"。',
+              true,
+            )
+          }
           if (params.args?.async === true) {
-            const job = createDelegateJob()
+            const job = createDelegateJob(agent, delegateMode)
             void runDelegateJob(job, agent, params.args)
             return await finalizeResult(
               params.callId,
               JSON.stringify({ jobId: job.id, status: 'running', startedAt: job.startedAt }),
               false,
             )
+          }
+          if (delegateMode === 'session') {
+            const entry = activeCalls.get(params.callId)
+            if (entry) entry.cancelDelegate = () => abortSessionAgent(agent)
           }
           const delegated = await executeMainAgentDelegation(
             agent,
@@ -1428,11 +1581,15 @@ export function attachToolBridge(
     },
   )
 
-  const unregAbort = gateway.handle<ToolAbortParams, { aborted: boolean }>(
+  const unregAbort = gateway.handle<ToolAbortParams, { aborted: boolean; error?: string }>(
     'tools.abort',
-    ({ callId }) => {
+    async ({ callId }) => {
       const entry = activeCalls.get(callId)
       if (!entry) return { aborted: false }
+      if (entry.cancelDelegate) {
+        const result = await entry.cancelDelegate()
+        if (!result.ok) return { aborted: false, error: result.message }
+      }
       entry.controller.abort(new Error('Aborted by browser extension'))
       return { aborted: true }
     },
@@ -1461,12 +1618,19 @@ export function attachToolBridge(
     activeCalls.clear()
     snapshots.clear()
     for (const job of delegateJobs.values()) {
-      if (job.status === 'running') {
-        job.controller.abort(new Error('Tool bridge disposed'))
-        job.status = 'cancelled'
-        job.finishedAt = Date.now()
-        job.finish()
+      if (job.status !== 'running') continue
+      if (job.mode === 'session') {
+        try {
+          job.agent.cancel?.({ kind: 'user' }, { keepInbox: true })
+        } catch {
+          // best-effort real abort during teardown
+        }
       }
+      job.cancelRequested = true
+      job.controller.abort(new Error('Tool bridge disposed'))
+      job.status = 'cancelled'
+      job.finishedAt = Date.now()
+      job.finish()
     }
     delegateJobs.clear()
     // Remove spill files produced during this session.
