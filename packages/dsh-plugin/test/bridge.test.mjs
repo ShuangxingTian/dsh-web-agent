@@ -157,6 +157,13 @@ async function connectMockExtension(url, token, options = {}) {
     } catch {
       return
     }
+    if (frame.kind === 'req') {
+      if (typeof options.onRequest === 'function') {
+        const result = options.onRequest(frame)
+        ws.send(JSON.stringify({ kind: 'res', id: frame.id, ok: true, result: result ?? { ok: true } }))
+      }
+      return
+    }
     if (frame.kind !== 'res') return
     const entry = pending.get(frame.id)
     if (!entry) return
@@ -1094,6 +1101,42 @@ test('status keeps defaultSessionId distinct from the tab-bound session', async 
     const boundIds = new Set((status.tabs || []).map((t) => t.boundSessionId).filter(Boolean))
     const badgeSessions = (status.sessions || []).filter((s) => boundIds.has(s.sessionId)).map((s) => s.sessionId)
     assert.deepEqual(badgeSessions, ['sess-bound'])
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 23. /api/launch with newTab + targetSessionId forces a new tab via tab.focus.
+// ---------------------------------------------------------------------------
+test('/api/launch newTab=true requests a new tab and forwards targetSessionId', async () => {
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools, {})
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  const requests = []
+  try {
+    const ext = await connectMockExtension(url, token, {
+      clientId: 'client-newtab',
+      onRequest: (frame) => {
+        requests.push(frame)
+        return { ok: true, tabId: 987 }
+      },
+    })
+    await ext.sendReq('tab.register', { tab: tabInfo(1) })
+    const res = await fetch('http://' + host + ':' + port + '/api/launch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ site: 'gemini', newTab: true, targetSessionId: 'sess-z' }),
+    })
+    const body = await res.json()
+    assert.equal(body.status, 'reused', 'must reuse the connected extension, not relaunch a browser')
+    const focus = requests.find((r) => r.method === 'tab.focus')
+    assert.ok(focus, 'tab.focus must be sent to the extension')
+    assert.equal(focus.params.newTab, true)
+    assert.equal(focus.params.siteId, 'gemini')
+    assert.equal(focus.params.targetSessionId, 'sess-z')
     ext.close()
   } finally {
     await harness.cleanup()

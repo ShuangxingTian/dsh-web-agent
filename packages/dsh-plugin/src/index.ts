@@ -339,6 +339,8 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     site?: SiteId
     targetUrl?: string
     extensionDir?: string
+    newTab?: boolean
+    targetSessionId?: string
   }) => {
     const site: SiteId = args.site ?? config.defaultSite ?? 'gemini'
     const { host, port } = await gateway.start()
@@ -350,6 +352,31 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     // the profile's extension index when an instance is already alive.
     if (gateway.connectedClients.length > 0) {
       try {
+        // Force a NEW tab (and pre-bind a DSH session) instead of reusing.
+        if (args.newTab === true) {
+          await gateway.request<
+            { siteId: SiteId; targetUrl?: string; newTab: true; targetSessionId?: string },
+            { ok: boolean; tabId?: number }
+          >(
+            'tab.focus',
+            {
+              siteId: site,
+              targetUrl: args.targetUrl,
+              newTab: true,
+              ...(args.targetSessionId ? { targetSessionId: args.targetSessionId } : {}),
+            },
+            { timeoutMs: 10_000 },
+          )
+          return {
+            status: 'reused',
+            site,
+            gatewayUrl,
+            handshakeUrl: '',
+            extensionDir,
+            newTab: true,
+            ...(args.targetSessionId ? { targetSessionId: args.targetSessionId } : {}),
+          }
+        }
         const existingTab = !args.targetUrl
           ? tabs.list().find((t) => t.siteId === site)
           : undefined
@@ -421,10 +448,10 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
       for await (const chunk of req) {
         chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
       }
-      let body: { site?: SiteId; targetUrl?: string } = {}
+      let body: { site?: SiteId; targetUrl?: string; newTab?: boolean; targetSessionId?: string } = {}
       try {
         const raw = Buffer.concat(chunks).toString('utf8').trim()
-        if (raw) body = JSON.parse(raw) as { site?: SiteId; targetUrl?: string }
+        if (raw) body = JSON.parse(raw) as { site?: SiteId; targetUrl?: string; newTab?: boolean; targetSessionId?: string }
       } catch {
         res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ error: 'Invalid JSON body' }))

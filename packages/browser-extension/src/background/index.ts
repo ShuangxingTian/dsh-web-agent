@@ -75,6 +75,8 @@ let rpcSeq = 0
 
 const pending = new Map<string, PendingRpc>()
 const activeTabs = new Map<number, Omit<TabInfo, 'updatedAt'>>()
+// DSH session to auto-bind when a newly created tab registers / finishes loading.
+const pendingSessionByTabId = new Map<number, string>()
 
 /**
  * Broadcast the live DSH gateway connection state to every registered tab AND
@@ -227,9 +229,30 @@ async function handleIncomingRequest(frame: WsRequestFrame): Promise<void> {
       const openResult: TabOpenResult = { tabId }
       result = openResult
     } else if (frame.method === 'tab.focus') {
-      const { tabId } = frame.params as { tabId: number }
-      await chrome.tabs.update(tabId, { active: true })
-      result = { ok: true }
+      const params = frame.params as {
+        tabId?: number
+        siteId?: SiteId
+        url?: string
+        targetUrl?: string
+        newTab?: boolean
+        targetSessionId?: string
+      }
+      if (params.newTab === true) {
+        const url = params.url
+          ?? params.targetUrl
+          ?? (params.siteId ? SITE_DEFAULT_URLS[params.siteId] : undefined)
+          ?? SITE_DEFAULT_URLS.gemini
+        const created = await chrome.tabs.create({ url, active: true })
+        if (created.id !== undefined && params.targetSessionId) {
+          pendingSessionByTabId.set(created.id, params.targetSessionId)
+        }
+        result = { ok: true, tabId: created.id ?? -1 }
+      } else {
+        const tabId = params.tabId
+        if (tabId === undefined) throw new Error('tab.focus requires tabId when newTab is not true')
+        await chrome.tabs.update(tabId, { active: true })
+        result = { ok: true }
+      }
     } else {
       sendFrame({
         kind: 'res',
@@ -414,9 +437,19 @@ async function scanExistingHandshakeTabs(): Promise<void> {
 // Capture local handshake URL opened by DSH launcher: http://127.0.0.1:<port>/dsh-handshake?token=...&site=gemini
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   tryHandleHandshakeUrl(tabId, changeInfo.url ?? tab.url)
+  if (changeInfo.status === 'complete') {
+    const pendingSession = pendingSessionByTabId.get(tabId)
+    if (pendingSession) {
+      pendingSessionByTabId.delete(tabId)
+      void chrome.tabs
+        .sendMessage(tabId, { type: 'bg:bind_session', targetSessionId: pendingSession })
+        .catch(() => undefined)
+    }
+  }
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingSessionByTabId.delete(tabId)
   if (activeTabs.delete(tabId) && authenticated) {
     void sendRequest('tab.unregister', { tabId }).catch(() => undefined)
   }
@@ -434,7 +467,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (authenticated) {
       void sendRequest('tab.register', { tab }).catch(() => undefined)
     }
-    sendResponse({ ok: true, tabId, connected: authenticated })
+    const initialTargetSessionId = pendingSessionByTabId.get(tabId)
+    if (initialTargetSessionId) pendingSessionByTabId.delete(tabId)
+    sendResponse({
+      ok: true,
+      tabId,
+      connected: authenticated,
+      ...(initialTargetSessionId ? { initialTargetSessionId } : {}),
+    })
     return false
   }
 

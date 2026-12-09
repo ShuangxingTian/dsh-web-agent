@@ -125,7 +125,7 @@ function bootstrapContentScript(): void {
   const registerCurrentTab = (): void => {
     const status: TabStatus = adapter.isLoggedIn() ? 'idle' : 'logged_out'
     void chrome.runtime
-      .sendMessage<{ ok: boolean; tabId?: number; connected?: boolean }>({
+      .sendMessage<{ ok: boolean; tabId?: number; connected?: boolean; initialTargetSessionId?: string }>({
         type: 'content:tab.register',
         payload: {
           siteId: adapter.id,
@@ -139,6 +139,9 @@ function bootstrapContentScript(): void {
         if (res && typeof res.connected === 'boolean') {
           ui.setConnected(res.connected)
           if (res.connected) void fetchToolsList(false)
+        }
+        if (res && typeof res.initialTargetSessionId === 'string' && res.initialTargetSessionId) {
+          applyBoundSession(res.initialTargetSessionId)
         }
       })
       .catch(() => undefined)
@@ -365,6 +368,15 @@ function bootstrapContentScript(): void {
     }
   }
 
+  /** Apply a session binding pushed by the background (new-tab auto-binding). */
+  const applyBoundSession = (sessionId: string): void => {
+    if (!sessionId) return
+    targetSessionId = sessionId
+    persistBinding(sessionId)
+    ui.appendLog('已自动绑定 DSH 会话 ' + sessionId, 'idle')
+    void fetchToolsList(false)
+  }
+
   // Treat the message already on screen as pre-existing so a page refresh does
   // not replay historical ```json tool blocks or fire stale tool calls.
   const initialSnapshot = adapter.readLatestResponse()
@@ -507,7 +519,12 @@ function bootstrapContentScript(): void {
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    const msg = message as { type?: string; params?: unknown; connected?: unknown }
+    const msg = message as { type?: string; params?: unknown; connected?: unknown; targetSessionId?: unknown }
+    if (msg.type === 'bg:bind_session') {
+      if (typeof msg.targetSessionId === 'string') applyBoundSession(msg.targetSessionId)
+      sendResponse({ ok: true })
+      return false
+    }
     if (msg.type === 'bg:connection_state') {
       if (typeof msg.connected === 'boolean') {
         ui.setConnected(msg.connected)

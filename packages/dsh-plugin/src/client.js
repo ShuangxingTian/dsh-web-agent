@@ -47,7 +47,7 @@ window.__ModuleLoader__.load({
         React.Fragment,
         null,
         h(WebAiGuideIcon, { size: 15 }),
-        h('span', { style: { marginLeft: 6 } }, (tab && tab.title) || 'Web AI 桥接'),
+        h('span', { style: { marginLeft: 6 } }, (tab && tab.title) || 'Web Agent'),
       );
     }
 
@@ -55,6 +55,7 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = useState(null);
       const [loading, setLoading] = useState(true);
       const [launchingSite, setLaunchingSite] = useState(null);
+      const [launchingSessionId, setLaunchingSessionId] = useState(null);
       const [notice, setNotice] = useState(null);
       const [error, setError] = useState(null);
 
@@ -104,6 +105,30 @@ window.__ModuleLoader__.load({
             setError(err instanceof Error ? err.message : '启动失败');
           } finally {
             setLaunchingSite(null);
+          }
+        },
+        [fetchStatus],
+      );
+
+      const handleLaunchSession = useCallback(
+        async (sessionId) => {
+          setLaunchingSessionId(sessionId);
+          setNotice(null);
+          setError(null);
+          try {
+            const res = await fetch(`${DEFAULT_API_BASE}/api/launch`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ site: 'gemini', newTab: true, targetSessionId: sessionId }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+            setNotice('已为该会话新开 Gemini 标签页并自动绑定');
+            setTimeout(() => void fetchStatus(), 1200);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : '新开标签页失败');
+          } finally {
+            setLaunchingSessionId(null);
           }
         },
         [fetchStatus],
@@ -177,7 +202,7 @@ window.__ModuleLoader__.load({
                 display: 'inline-block',
               },
             }),
-            h('strong', { style: { fontSize: '14px' } }, 'Web AI 桥接'),
+            h('strong', { style: { fontSize: '14px' } }, 'Web Agent'),
             h(
               'span',
               {
@@ -401,9 +426,33 @@ window.__ModuleLoader__.load({
                         ),
                     ),
                     h(
-                      'span',
-                      { style: { fontSize: '11px', color: session.status === 'running' ? '#d29922' : '#2ea043', flex: '0 0 auto' } },
-                      session.status || 'idle',
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto' } },
+                      h(
+                        'span',
+                        { style: { fontSize: '11px', color: session.status === 'running' ? '#d29922' : '#2ea043' } },
+                        session.status || 'idle',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          disabled: launchingSessionId !== null,
+                          title: '为该会话新开 Gemini 标签页并自动绑定',
+                          onClick: () => void handleLaunchSession(session.sessionId),
+                          style: {
+                            cursor: launchingSessionId !== null ? 'wait' : 'pointer',
+                            fontSize: '10px',
+                            padding: '1px 6px',
+                            borderRadius: '999px',
+                            border: '1px solid rgba(66,133,244,0.5)',
+                            background: 'rgba(66,133,244,0.12)',
+                            color: '#4285f4',
+                            whiteSpace: 'nowrap',
+                          },
+                        },
+                        launchingSessionId === session.sessionId ? '…' : '+ Gemini',
+                      ),
                     ),
                   ),
                   h(
@@ -516,7 +565,7 @@ window.__ModuleLoader__.load({
           sCtx.effect(() =>
             sCtx.shortcuts.register({
               id: COMMAND_ID,
-              label: () => 'Web AI 桥接',
+              label: () => 'Web Agent',
               aliases: ['web ai', 'web-ai', 'gemini'],
               defaults: {
                 'desktop:macos': { code: 'KeyW', modifiers: ['primary', 'shift'] },
@@ -547,13 +596,13 @@ window.__ModuleLoader__.load({
           id: WEB_AI_ID,
           kind: WEB_AI_KIND,
           priority: 'extension',
-          title: () => 'Web AI 桥接',
+          title: () => 'Web Agent',
           guide: [
             {
               id: 'web-ai',
               commandId: COMMAND_ID,
               order: 40,
-              title: () => 'Web AI 桥接',
+              title: () => 'Web Agent',
               description: () => '一键启动并连接 Gemini / ChatGPT / DeepSeek / Claude',
               icon: WebAiGuideIcon,
             },
