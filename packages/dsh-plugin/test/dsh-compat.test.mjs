@@ -16,7 +16,7 @@ import {
   subagentsFacadeFromService,
   getSubagents,
   assembleToolNames,
-} from '../dist/dsh-compat.js'
+} from '../dist/compat/index.js'
 
 test('resolveService prefers direct property then ctx.get fallback', () => {
   assert.equal(resolveService({ tools: { tag: 'direct' } }, 'tools').tag, 'direct')

@@ -8,25 +8,25 @@ import type {
   TabStateEvent,
   TabUnregisterParams,
 } from '@dsh-web-agent/protocol'
-import { LocalWsGateway } from './gateway.js'
+import { LocalWsGateway } from './transport/gateway.js'
 import {
   buildHandshakeUrl,
   detectBrowserExecutable,
   launchIsolatedBrowser,
   type LaunchBrowserOptions,
-} from './launcher.js'
-import { TabPool } from './tab-pool.js'
-import {
-  attachToolBridge,
-  type DshAgent,
-  type DshApprovalService,
-  type DshSandboxPolicyService,
-  type DshSessionTitleService,
-  type DshSkillsService,
-  type DshSubagentRunner,
-  type DshSystemPromptService,
-  type DshToolsService,
-} from './tool-bridge.js'
+} from './transport/launcher.js'
+import { TabPool } from './transport/tab-pool.js'
+import { attachToolBridge } from './bridge/index.js'
+import type {
+  DshAgent,
+  DshApprovalService,
+  DshSandboxPolicyService,
+  DshSessionTitleService,
+  DshSkillsService,
+  DshSubagentRunner,
+  DshSystemPromptService,
+  DshToolsService,
+} from './compat/types.js'
 import {
   createLogger,
   getSubagents,
@@ -36,18 +36,19 @@ import {
   resolveActiveAgent,
   resolveService,
   summarizeSessions as compatSummarizeSessions,
-} from './dsh-compat.js'
+} from './compat/index.js'
 
-export { LocalWsGateway } from './gateway.js'
-export { TabPool } from './tab-pool.js'
+export { LocalWsGateway } from './transport/gateway.js'
+export { TabPool } from './transport/tab-pool.js'
 export {
   buildHandshakeUrl,
   detectBrowserExecutable,
   launchIsolatedBrowser,
   type LaunchBrowserOptions,
-} from './launcher.js'
-export { attachToolBridge } from './tool-bridge.js'
-export type { DshToolRegistration, DshToolsService, ToolBridgeOptions } from './tool-bridge.js'
+} from './transport/launcher.js'
+export { attachToolBridge, registerToolBridge } from './bridge/index.js'
+export type { ToolBridgeOptions } from './bridge/index.js'
+export type { DshToolRegistration, DshToolsService } from './compat/types.js'
 
 export interface WebAiBridgeConfig {
   readonly host?: string
@@ -129,7 +130,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
   // Last DSH session each browser tab bound to (by numeric tabId).
   const boundSessionByTab = new Map<number, string>()
 
-  // All DSH service access goes through dsh-compat (ctx[name] ?? ctx.get(name)).
+  // All DSH service access goes through compat/ (ctx[name] ?? ctx.get(name)).
   const toolsService = resolveService<DshToolsService>(ctx, 'tools')
   const subagentsRaw = getSubagents(ctx).service as unknown as DshSubagentRunner | undefined
   const resolveSubagents = (): DshSubagentRunner | undefined => getSubagents(ctx).service

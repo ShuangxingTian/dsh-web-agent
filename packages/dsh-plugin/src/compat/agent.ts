@@ -1,0 +1,256 @@
+/** Agent / session reads, active-root resolution, followup/idle waits and host cancel. */
+
+import type { SessionSummary } from '@dsh-web-agent/protocol'
+import type {
+  DshAgent,
+  DshContentBlock,
+  DshSessionEventLike,
+  DshSessionTitleService,
+  AgentRegistryLike,
+} from './types.js'
+import { getAgentRegistry, resolveService, titleOfSession } from './services.js'
+
+export function agentStatus(agent: DshAgent): 'idle' | 'running' | undefined {
+  return agent.status
+}
+
+export function sessionIdOf(agent: DshAgent): string {
+  return agent.session?.id ?? agent.id
+}
+
+export function sessionSeq(agent: DshAgent): number | undefined {
+  return agent.session?.seq
+}
+
+export function sessionCwd(agent: DshAgent): string | undefined {
+  return agent.session?.header?.cwd
+}
+
+export function sessionCreatedAt(agent: DshAgent): number {
+  return agent.session?.header?.createdAt ?? 0
+}
+
+export function snapshotEvents(agent: DshAgent): readonly DshSessionEventLike[] {
+  try {
+    return agent.session?.snapshotEvents?.() ?? []
+  } catch {
+    return []
+  }
+}
+
+function isRootAgent(agent: DshAgent): boolean {
+  const record = agent as unknown as Record<string, unknown>
+  if (record.parentId !== undefined && record.parentId !== null) return false
+  if (record.isRoot === false) return false
+  return true
+}
+
+function safeAgentList(registry: AgentRegistryLike | undefined): DshAgent[] {
+  try {
+    return [...(registry?.list?.() ?? [])]
+  } catch {
+    return []
+  }
+}
+
+/** All live top-level Agents (bindable DSH sessions). */
+export function listRootAgents(ctx: unknown): readonly DshAgent[] {
+  const registry = getAgentRegistry(ctx)
+  if (!registry) return []
+  try {
+    if (typeof registry.roots === 'function') return registry.roots()
+  } catch {
+    // fall through
+  }
+  return safeAgentList(registry).filter(isRootAgent)
+}
+
+/**
+ * Resolve the active root Agent for one target session (or the most active
+ * root when omitted). Uses runtime feature detection only.
+ */
+export function resolveActiveAgent(ctx: unknown, targetSessionId?: string): DshAgent | undefined {
+  const registry = getAgentRegistry(ctx)
+  if (!registry) return undefined
+  if (targetSessionId) {
+    try {
+      const exact = registry.get?.(targetSessionId)
+      if (exact) return exact
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    const initiator = registry.currentInitiator?.()
+    if (initiator) return initiator
+  } catch {
+    // ignore
+  }
+  const list = safeAgentList(registry)
+  if (list.length === 0) return undefined
+  const roots = list.filter(isRootAgent)
+  const pool = roots.length > 0 ? roots : list
+  const running = pool.filter((agent) => agent.status === 'running')
+  const candidates = running.length > 0 ? running : pool
+  let best = candidates[0]
+  for (const agent of candidates.slice(1)) {
+    if (
+      sessionCreatedAt(agent) > sessionCreatedAt(best)
+      || (sessionCreatedAt(agent) === sessionCreatedAt(best) && (sessionSeq(agent) ?? 0) > (sessionSeq(best) ?? 0))
+    ) {
+      best = agent
+    }
+  }
+  return best
+}
+
+/** Project one Agent into the wire SessionSummary shape. */
+export function toSessionSummary(agent: DshAgent, title?: string): SessionSummary {
+  const summary: { sessionId: string; title?: string; cwd?: string; status?: string; seq?: number } = {
+    sessionId: agent.id,
+  }
+  if (title) summary.title = title
+  const cwd = sessionCwd(agent)
+  if (cwd !== undefined) summary.cwd = cwd
+  if (agent.status !== undefined) summary.status = agent.status
+  if (typeof agent.session?.seq === 'number') summary.seq = agent.session.seq
+  return summary
+}
+
+export function summarizeSessions(ctx: unknown, titleService?: DshSessionTitleService): SessionSummary[] {
+  return listRootAgents(ctx).map((agent) => toSessionSummary(agent, titleOfSession(titleService, agent.session)))
+}
+
+// ---------------------------------------------------------------------------
+// Agent execution / real cancellation
+// ---------------------------------------------------------------------------
+
+export function canFollowup(agent: DshAgent): boolean {
+  return typeof agent.followup === 'function'
+}
+
+export function canAwaitIdle(agent: DshAgent): boolean {
+  return typeof agent.whenIdle === 'function'
+}
+
+export function followupAgent(
+  agent: DshAgent,
+  message: {
+    readonly id: string
+    readonly role: 'user'
+    readonly content: readonly DshContentBlock[]
+    readonly source: { readonly kind: string }
+  },
+): boolean {
+  if (typeof agent.followup !== 'function') return false
+  agent.followup(message)
+  return true
+}
+
+/** Wait for agent quiescence, polling status when whenIdle is unavailable. */
+export function whenAgentIdle(agent: DshAgent): Promise<void> {
+  if (typeof agent.whenIdle === 'function') return agent.whenIdle()
+  return new Promise<void>((resolve) => {
+    const tick = (): void => {
+      if (agent.status !== 'running') resolve()
+      else setTimeout(tick, 100)
+    }
+    tick()
+  })
+}
+
+export interface CancelResult {
+  readonly ok: boolean
+  readonly code?: 'NO_ABORT_API' | 'ABORT_FAILED' | 'ABORT_TIMEOUT'
+  readonly message?: string
+}
+
+/** Best-effort immediate cancellation without waiting (for teardown paths). */
+export function tryCancelAgentSync(agent: DshAgent): boolean {
+  const rec = agent as unknown as Record<string, unknown>
+  try {
+    if (typeof agent.cancel === 'function') {
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      return true
+    }
+    for (const method of ['abort', 'interrupt', 'stop'] as const) {
+      const fn = rec[method]
+      if (typeof fn === 'function') {
+        ;(fn as () => void).call(agent)
+        return true
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false
+}
+
+/**
+ * Really abort the host Agent's active turn/tool loop and wait until it leaves
+ * 'running'. Never fakes success: missing API => NO_ABORT_API, timeout =>
+ * ABORT_TIMEOUT.
+ */
+export async function cancelAgent(agent: DshAgent, timeoutMs = 8000): Promise<CancelResult> {
+  if (agent.status !== 'running') return { ok: true }
+  const rec = agent as unknown as Record<string, unknown>
+  let invoked = false
+  try {
+    if (typeof agent.cancel === 'function') {
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      invoked = true
+    } else if (typeof rec.abort === 'function') {
+      ;(rec.abort as () => void).call(agent)
+      invoked = true
+    } else if (typeof rec.interrupt === 'function') {
+      ;(rec.interrupt as () => void).call(agent)
+      invoked = true
+    } else if (typeof rec.stop === 'function') {
+      ;(rec.stop as () => void).call(agent)
+      invoked = true
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'ABORT_FAILED',
+      message: 'ABORT_FAILED: ' + (err instanceof Error ? err.message : String(err)),
+    }
+  }
+  if (!invoked) {
+    return {
+      ok: false,
+      code: 'NO_ABORT_API',
+      message: 'NO_ABORT_API: this DSH Agent exposes no cancel()/abort()/interrupt()/stop() API',
+    }
+  }
+  const deadline = Date.now() + timeoutMs
+  while (agent.status === 'running' && Date.now() < deadline) {
+    if (typeof agent.whenIdle === 'function') {
+      const remaining = Math.max(1, deadline - Date.now())
+      try {
+        await Promise.race([
+          agent.whenIdle(),
+          new Promise<void>((resolve) => setTimeout(resolve, remaining)),
+        ])
+      } catch {
+        // keep polling status
+      }
+    } else {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    }
+  }
+  if (agent.status === 'running') {
+    return {
+      ok: false,
+      code: 'ABORT_TIMEOUT',
+      message: 'ABORT_TIMEOUT: agent stayed running after cancel()',
+    }
+  }
+  return { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Session events / content blocks
+// ---------------------------------------------------------------------------
+
+/** Subscribe to one Agent's 'session/event'; returns an unsubscribe fn. */

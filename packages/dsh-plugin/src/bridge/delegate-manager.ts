@@ -1,0 +1,367 @@
+/**
+ * dsh_delegate execution engine: session/isolated delegation, the async
+ * job table (status/cancel), and the SESSION_BUSY single-owner guard.
+ */
+
+import { randomUUID } from 'node:crypto'
+import {
+  agentStatus,
+  canAwaitIdle,
+  canFollowup,
+  cancelAgent,
+  followupAgent,
+  sessionIdOf,
+  sessionSeq,
+  snapshotEvents,
+  tryCancelAgentSync,
+  whenAgentIdle,
+} from '../compat/agent.js'
+import {
+  assistantMessageBlocks,
+  assistantStreamText,
+  flattenBlocks,
+  isAssistantEvent,
+  subscribeSessionEvents,
+} from '../compat/events.js'
+import {
+  startIsolatedRun,
+  subagentsFacadeFromService,
+  waitForSubagentTreeWork,
+} from '../compat/subagent.js'
+import type {
+  DshAgent,
+  DshContentBlock,
+  DshSessionEventLike,
+  DshSubagentRunner,
+} from '../compat/types.js'
+
+export interface DelegateJob {
+  readonly id: string
+  readonly startedAt: number
+  readonly controller: AbortController
+  readonly mode: 'session' | 'isolated'
+  readonly agent: DshAgent
+  readonly sessionId: string
+  cancelRequested: boolean
+  status: 'running' | 'completed' | 'cancelled' | 'failed'
+  text?: string
+  isError?: boolean
+  finishedAt?: number
+  readonly done: Promise<void>
+  readonly finish: () => void
+}
+
+function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+function buildDelegationPrompt(rawTask: string, rawContext: string): string[] {
+  const promptParts = [
+    '[Delegated from Web AI]',
+    'Execute the task below. You may decide whether to handle it directly or delegate to local subagents, wait for all work to finish, and respond with a clear final summary of results and any changed files.',
+    '',
+    rawTask,
+  ]
+  if (rawContext) promptParts.push('', 'Additional context:', rawContext)
+  return promptParts
+}
+
+/**
+ * Really abort the host Agent's active turn/tool loop. Real DSH API is
+ * `agent.cancel({ kind: 'user' }, { keepInbox: true })`; then wait briefly for
+ * it to leave `running`. Returns ok:false (never fakes success) when the host
+ * exposes no cancel API or the abort times out.
+ */
+export async function abortSessionAgent(
+  agent: DshAgent,
+  timeoutMs = 8000,
+): Promise<{ ok: boolean; message?: string }> {
+  return await cancelAgent(agent, timeoutMs)
+}
+
+/**
+ * Isolated delegation: derive a clean one-shot child Agent from the bound
+ * session via the DSH native subagents service, run it, return its final text,
+ * and dispose it. Zero pollution to the bound (main) session.
+ */
+async function executeIsolatedDelegation(
+  agent: DshAgent,
+  subagents: DshSubagentRunner | undefined,
+  rawTask: string,
+  rawContext: string,
+  signal: AbortSignal,
+  exclude: readonly string[] | undefined,
+): Promise<{ text: string; isError: boolean }> {
+  const promptText = buildDelegationPrompt(rawTask, rawContext).join('\n')
+  const started = await startIsolatedRun(subagentsFacadeFromService(subagents), {
+    agent,
+    promptText,
+    signal,
+    ...(exclude === undefined ? {} : { exclude }),
+    label: 'web-ai isolated',
+  })
+  if (!started.ok || !started.run) {
+    return { text: started.text ?? 'ISOLATED_DELEGATE_FAILED: unknown isolated start error', isError: true }
+  }
+  const run = started.run
+  try {
+    const res = await run.result
+    const text = flattenBlocks(res.output ?? []).trim()
+    const ok = res.stopReason === 'completed'
+    if (!text) {
+      return {
+        text: ok
+          ? 'DSH isolated agent finished without producing assistant text.'
+          : (res.diagnostic ?? 'DSH isolated delegation failed (' + res.stopReason + ').'),
+        isError: !ok,
+      }
+    }
+    return { text, isError: !ok }
+  } catch (err) {
+    return { text: 'ISOLATED_DELEGATE_FAILED: ' + (err instanceof Error ? err.message : String(err)), isError: true }
+  } finally {
+    await run.dispose().catch(() => undefined)
+  }
+}
+
+export async function executeMainAgentDelegation(
+  agent: DshAgent,
+  subagents: DshSubagentRunner | undefined,
+  args: Record<string, unknown> | undefined,
+  signal: AbortSignal,
+  options: { readonly isolatedProviderExclude?: readonly string[] } = {},
+): Promise<{ text: string; isError: boolean }> {
+  const rawTask = typeof args?.task === 'string' ? args.task.trim() : ''
+  if (!rawTask) {
+    return { text: 'dsh_delegate requires a non-empty string "task" argument.', isError: true }
+  }
+  const rawContext = typeof args?.context === 'string' ? args.context.trim() : ''
+  const mode = args?.mode === 'isolated' ? 'isolated' : 'session'
+  if (mode === 'isolated') {
+    return await executeIsolatedDelegation(agent, subagents, rawTask, rawContext, signal, options.isolatedProviderExclude)
+  }
+  if (!canFollowup(agent) || !canAwaitIdle(agent)) {
+    return {
+      text: 'MAIN_AGENT_UNAVAILABLE: active DSH Agent does not expose followup()/whenIdle() for delegation.',
+      isError: true,
+    }
+  }
+  const promptParts = buildDelegationPrompt(rawTask, rawContext)
+
+  const startSeq = sessionSeq(agent) ?? 0
+  let lastAssistantBlocks: readonly DshContentBlock[] | undefined
+  const streamedFallback: string[] = []
+
+  const foldEvent = (ev: DshSessionEventLike | undefined): void => {
+    if (!ev || (typeof ev.seq === 'number' && ev.seq <= startSeq)) return
+    const blocks = isAssistantEvent(ev) ? assistantMessageBlocks(ev) : undefined
+    if (blocks) {
+      lastAssistantBlocks = blocks
+      streamedFallback.length = 0
+      return
+    }
+    if (isAssistantEvent(ev) && lastAssistantBlocks === undefined) {
+      const text = assistantStreamText(ev)
+      if (text) streamedFallback.push(text)
+    }
+  }
+
+  const unsubscribe = subscribeSessionEvents(agent, foldEvent)
+
+  try {
+    followupAgent(agent, {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: promptParts.join('\n') }],
+      source: { kind: 'web-ai' },
+    })
+
+    // Converge until both the main agent and any subagents it spawned settle.
+    while (!signal.aborted) {
+      await waitWithSignal(whenAgentIdle(agent), signal)
+      const idleSeq = sessionSeq(agent)
+      const hasTreeWork = await waitWithSignal(waitForSubagentTreeWork(subagents, agent), signal)
+      if (
+        !hasTreeWork &&
+        (agentStatus(agent) === undefined || agentStatus(agent) === 'idle') &&
+        sessionSeq(agent) === idleSeq
+      ) {
+        break
+      }
+    }
+
+    if (lastAssistantBlocks === undefined && streamedFallback.length === 0) {
+      const snapshot = snapshotEvents(agent)
+      for (const ev of snapshot) foldEvent(ev)
+    }
+
+    const visibleBlocks =
+      lastAssistantBlocks !== undefined
+        ? lastAssistantBlocks.filter((b) => b.type !== 'reasoning' && b.type !== 'thinking')
+        : undefined
+    const finalText =
+      visibleBlocks && visibleBlocks.length > 0
+        ? flattenBlocks(visibleBlocks).trim()
+        : lastAssistantBlocks !== undefined
+          ? flattenBlocks(lastAssistantBlocks).trim()
+          : streamedFallback.join('').trim()
+
+    if (!finalText) {
+      return { text: 'DSH main agent finished without producing assistant text.', isError: false }
+    }
+    return { text: finalText, isError: false }
+  } finally {
+    unsubscribe()
+  }
+}
+
+export interface DelegateManagerOptions {
+  readonly subagents?: DshSubagentRunner
+  readonly getSubagents?: () => DshSubagentRunner | undefined
+  readonly isolatedProviderExclude?: readonly string[]
+}
+
+export function createDelegateManager(options: DelegateManagerOptions = {}) {
+  const delegateJobs = new Map<string, DelegateJob>()
+  const createDelegateJob = (agent: DshAgent, mode: 'session' | 'isolated'): DelegateJob => {
+    let finish = (): void => {}
+    const done = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const job: DelegateJob = {
+      id: 'job-' + randomUUID(),
+      startedAt: Date.now(),
+      controller: new AbortController(),
+      mode,
+      agent,
+      sessionId: sessionIdOf(agent),
+      cancelRequested: false,
+      status: 'running',
+      done,
+      finish,
+    }
+    delegateJobs.set(job.id, job)
+    return job
+  }
+
+  const finishDelegateJob = (job: DelegateJob): void => {
+    job.finishedAt = Date.now()
+    job.finish()
+  }
+
+  const runDelegateJob = async (
+    job: DelegateJob,
+    agent: DshAgent,
+    args: Record<string, unknown> | undefined,
+  ): Promise<void> => {
+    try {
+      const delegated = await executeMainAgentDelegation(agent, options.subagents ?? options.getSubagents?.(), args, job.controller.signal, {
+        isolatedProviderExclude: options.isolatedProviderExclude,
+      })
+      job.text = delegated.text
+      job.isError = delegated.isError
+      job.status = job.cancelRequested || job.controller.signal.aborted ? 'cancelled' : 'completed'
+    } catch (err) {
+      job.text = err instanceof Error ? err.message : String(err)
+      job.isError = true
+      job.status = job.cancelRequested || job.controller.signal.aborted ? 'cancelled' : 'failed'
+    } finally {
+      finishDelegateJob(job)
+    }
+  }
+
+  /** True when another unfinished session-mode delegation already owns this session. */
+  const hasRunningSessionJob = (sessionId: string): boolean =>
+    [...delegateJobs.values()].some(
+      (job) => job.status === 'running' && job.mode === 'session' && job.sessionId === sessionId,
+    )
+
+  /** Really cancel one running delegate job (isolated: dispose child; session: host cancel). */
+  const cancelRunningJob = async (job: DelegateJob): Promise<{ ok: boolean; message?: string }> => {
+    if (job.status !== 'running') return { ok: true }
+    if (job.mode === 'isolated') {
+      job.cancelRequested = true
+      job.controller.abort(new Error('Cancelled by web AI'))
+      return { ok: true }
+    }
+    // session mode: abort the real host Agent turn/tool loop
+    const result = await abortSessionAgent(job.agent)
+    if (!result.ok) {
+      job.cancelRequested = false
+      return result
+    }
+    job.cancelRequested = true
+    // Unblock the waiting loop if it has not observed idle yet.
+    job.controller.abort(new Error('Cancelled by web AI'))
+    return { ok: true }
+  }
+
+  const waitForJob = async (job: DelegateJob, waitMs: number): Promise<void> => {
+    if (job.status !== 'running' || waitMs <= 0) return
+    await Promise.race([
+      job.done,
+      new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
+    ])
+  }
+
+  const delegateStatusResult = (job: DelegateJob): { text: string; isError: boolean } => {
+    const elapsed = (job.finishedAt ?? Date.now()) - job.startedAt
+    if (job.status === 'completed') return { text: job.text ?? '', isError: Boolean(job.isError) }
+    if (job.status === 'failed') return { text: job.text ?? 'delegation failed', isError: true }
+    if (job.status === 'cancelled') {
+      return { text: JSON.stringify({ jobId: job.id, status: 'cancelled', elapsedMs: elapsed }), isError: false }
+    }
+    return {
+      text: JSON.stringify({ jobId: job.id, status: 'running', elapsedMs: elapsed, startedAt: job.startedAt }),
+      isError: false,
+    }
+  }
+
+  return {
+    startJob(agent: DshAgent, mode: 'session' | 'isolated', args: Record<string, unknown> | undefined): DelegateJob {
+      const job = createDelegateJob(agent, mode)
+      void runDelegateJob(job, agent, args)
+      return job
+    },
+    getJob: (jobId: string): DelegateJob | undefined => delegateJobs.get(jobId),
+    hasRunningSessionJob,
+    cancelJob: cancelRunningJob,
+    waitForJob,
+    statusResult: delegateStatusResult,
+    elapsedOf: (job: DelegateJob): number => (job.finishedAt ?? Date.now()) - job.startedAt,
+    dispose(): void {
+      for (const job of delegateJobs.values()) {
+        if (job.status !== 'running') continue
+        if (job.mode === 'session') {
+          tryCancelAgentSync(job.agent)
+        }
+        job.cancelRequested = true
+        job.controller.abort(new Error('Tool bridge disposed'))
+        job.status = 'cancelled'
+        job.finishedAt = Date.now()
+        job.finish()
+      }
+      delegateJobs.clear()
+    },
+  }
+}
+
+export type DelegateManager = ReturnType<typeof createDelegateManager>
