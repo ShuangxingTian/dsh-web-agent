@@ -14,7 +14,7 @@ export const GROUP_LABELS: Record<ToolGroup, string> = {
   lsp: 'LSP',
   mcp: 'MCP',
   delegate: '委派',
-  attach: '附件',
+  attach: '图片',
 }
 
 export const PERMISSION_LABELS: Record<PermissionMode, string> = {

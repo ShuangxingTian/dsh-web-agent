@@ -7,6 +7,7 @@ import type {
   ProjectInstructions,
   ToolAttachment,
   RuntimeContextInfo,
+  SessionSummary,
   SkillCatalogEntry,
   ToolAbortParams,
   ToolCallParams,
@@ -42,6 +43,7 @@ export interface DshAgent {
   readonly id: string
   readonly status?: 'idle' | 'running'
   readonly session?: {
+    readonly id?: string
     readonly seq?: number
     readonly header?: { readonly cwd?: string }
     snapshotEvents?(): readonly DshSessionEventLike[]
@@ -60,6 +62,52 @@ export interface DshAgent {
 
 export interface DshSubagentTreeWaiter {
   waitForTreeWork?(agent: DshAgent): Promise<boolean>
+}
+
+/** One-shot child run returned by the DSH native subagents service. */
+export interface DshSubagentRunnerRun {
+  readonly id: string
+  readonly localAgent?: DshAgent
+  readonly result: Promise<{
+    readonly output: readonly DshContentBlock[]
+    readonly structured?: unknown
+    readonly diagnostic?: string
+    readonly stopReason: string
+  }>
+  dispose(): Promise<void>
+}
+
+/** Provider descriptor surfaced by the DSH subagents service. */
+export interface DshSubagentRunnerProvider {
+  readonly name: string
+  readonly inheritsParentContext?: boolean
+}
+
+/** Request accepted by the DSH native subagents service start(name, request). */
+export interface DshSubagentRunStartRequest {
+  readonly parent: DshAgent
+  readonly prompt: readonly DshContentBlock[]
+  readonly signal: AbortSignal
+  readonly label?: string
+  readonly maxDepth?: number
+  readonly agentOptions?: Record<string, unknown>
+}
+
+/**
+ * The DSH-native subagents service (ctx.subagents) used by dsh_delegate
+ * mode 'isolated' to derive a clean one-shot child Agent from the bound
+ * session cwd / permissions / skills. All members are optional so the bridge
+ * degrades gracefully when the service is absent.
+ */
+export interface DshSubagentRunner extends DshSubagentTreeWaiter {
+  list?(): readonly string[]
+  getProvider?(name: string): DshSubagentRunnerProvider | undefined
+  start?(name: string, request: DshSubagentRunStartRequest): Promise<DshSubagentRunnerRun>
+}
+
+/** DSH session-title service (ctx.sessionTitle), used to surface session titles. */
+export interface DshSessionTitleService {
+  get(session: unknown): { readonly title?: string } | undefined
 }
 
 export interface DshToolExecutionResult {
@@ -168,8 +216,8 @@ export interface ToolBridgeOptions {
   readonly spillDir?: string
   /** Resolve the Agent that authorizes tool execution (for approval/sandbox) and receives dsh_delegate turns. */
   readonly getAgent?: () => DshAgent | undefined
-  /** Optional subagents service used to wait for child subagents spawned by the main agent during dsh_delegate. */
-  readonly subagents?: DshSubagentTreeWaiter
+  /** DSH-native subagents service: waits for main-agent children and runs isolated one-shot children. */
+  readonly subagents?: DshSubagentRunner
   /** Expose the synchronous `dsh_delegate` main-agent delegation tool to web AI sessions (default: true). */
   readonly enableMainAgentDelegate?: boolean
   /** Live DSH skill registry (`ctx.skills`), used for the catalog and `dsh_get_skill`. */
@@ -178,8 +226,19 @@ export interface ToolBridgeOptions {
   readonly sandboxPolicy?: DshSandboxPolicyService
   /** Live approval service (`ctx.approval`). */
   readonly approval?: DshApprovalService
-  /** Live system-prompt service (`ctx.systemPrompt`), used to detect the presentation mode. */
+  /** Live system-prompt service (ctx.systemPrompt), used to detect the presentation mode. */
   readonly systemPrompt?: DshSystemPromptService
+  /** All live root Agents (ctx.agents.roots()), surfaced as bindable sessions. */
+  readonly listAgents?: () => readonly DshAgent[]
+  /** Look up one live Agent by session id (ctx.agents.get). */
+  readonly getAgentById?: (sessionId: string) => DshAgent | undefined
+  /** Live session-title service (ctx.sessionTitle), used for session labels. */
+  readonly sessionTitle?: DshSessionTitleService
+  /**
+   * Provider names excluded from dsh_delegate isolated mode (default: ['web-ai'])
+   * so an isolated delegation never recurses back into the browser provider.
+   */
+  readonly isolatedProviderExclude?: readonly string[]
 }
 
 export const DSH_DELEGATE_TOOL_NAME = 'dsh_delegate'
@@ -217,7 +276,7 @@ const ATTACH_MIME_BY_EXT: Record<string, string> = {
 const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
   name: DSH_DELEGATE_TOOL_NAME,
   description:
-    'Delegate a task to the DSH main model, which decides whether to execute directly or spawn local subagents, waits for all work to finish, and returns its final synthesized answer.',
+    'Delegate a task to DSH. mode="session" (default) continues the bound session via followup; mode="isolated" derives a clean one-shot child Agent from the bound session cwd/permissions/skills, runs it, returns the final text and releases it without polluting the main session.',
   parameters: {
     type: 'object',
     properties: {
@@ -227,12 +286,19 @@ const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
       },
       context: {
         type: 'string',
-        description: 'Optional extra context, file paths, or constraints.',
+        description:
+          'Optional extra context, file paths, or constraints. For session mode, add a 2-5 line delta brief of decisions made after the previous dsh_delegate result.',
+      },
+      mode: {
+        type: 'string',
+        enum: ['session', 'isolated'],
+        description:
+          'session (default): continue the bound session (multi-round edits). isolated: run a clean one-shot child Agent with zero pollution to the main session (read-only research / triage / build+test).',
       },
       async: {
         type: 'boolean',
         description:
-          'Set true to run the delegation in the background and return a jobId immediately (for long compile/simulation/synthesis tasks). Poll with dsh_delegate_status.',
+          'Set true to run the delegation in the background and return a jobId immediately (for long compile/simulation/synthesis tasks). Poll with dsh_delegate_status. Works for both modes and supports concurrent isolated jobs.',
       },
     },
     required: ['task'],
@@ -445,15 +511,97 @@ function extractStreamText(
   return parts.join('')
 }
 
+/** Build the shared delegated-task prompt lines. */
+function buildDelegationPrompt(rawTask: string, rawContext: string): string[] {
+  const promptParts = [
+    '[Delegated from Web AI]',
+    'Execute the task below. You may decide whether to handle it directly or delegate to local subagents, wait for all work to finish, and respond with a clear final summary of results and any changed files.',
+    '',
+    rawTask,
+  ]
+  if (rawContext) promptParts.push('', 'Additional context:', rawContext)
+  return promptParts
+}
+
+/**
+ * Isolated delegation: derive a clean one-shot child Agent from the bound
+ * session via the DSH native subagents service, run it, return its final text,
+ * and dispose it. Zero pollution to the bound (main) session.
+ */
+async function executeIsolatedDelegation(
+  agent: DshAgent,
+  subagents: DshSubagentRunner | undefined,
+  rawTask: string,
+  rawContext: string,
+  signal: AbortSignal,
+  exclude: readonly string[] | undefined,
+): Promise<{ text: string; isError: boolean }> {
+  if (!subagents?.start) {
+    return {
+      text: 'ISOLATED_UNAVAILABLE: no DSH native subagents service (ctx.subagents.start) is available; use mode="session" instead.',
+      isError: true,
+    }
+  }
+  const excluded = new Set(exclude ?? ['web-ai'])
+  const names = (subagents.list?.() ?? []).filter((name) => !excluded.has(name))
+  const provider = names.includes('spawn')
+    ? 'spawn'
+    : (names.find((name) => subagents.getProvider?.(name)?.inheritsParentContext === false) ?? names[0])
+  if (!provider) {
+    return {
+      text: 'ISOLATED_UNAVAILABLE: no isolated subagent provider is registered (available: '
+        + ((subagents.list?.() ?? []).join(', ') || 'none')
+        + '); use mode="session" instead.',
+      isError: true,
+    }
+  }
+  const promptText = buildDelegationPrompt(rawTask, rawContext).join('\n')
+  let run: DshSubagentRunnerRun
+  try {
+    run = await subagents.start(provider, {
+      parent: agent,
+      prompt: [{ type: 'text', text: promptText }],
+      signal,
+      label: 'web-ai isolated',
+    })
+  } catch (err) {
+    return { text: 'ISOLATED_DELEGATE_FAILED: ' + (err instanceof Error ? err.message : String(err)), isError: true }
+  }
+  try {
+    const res = await run.result
+    const text = flattenContent(res.output ?? []).trim()
+    const ok = res.stopReason === 'completed'
+    if (!text) {
+      return {
+        text: ok
+          ? 'DSH isolated agent finished without producing assistant text.'
+          : (res.diagnostic ?? 'DSH isolated delegation failed (' + res.stopReason + ').'),
+        isError: !ok,
+      }
+    }
+    return { text, isError: !ok }
+  } catch (err) {
+    return { text: 'ISOLATED_DELEGATE_FAILED: ' + (err instanceof Error ? err.message : String(err)), isError: true }
+  } finally {
+    await run.dispose().catch(() => undefined)
+  }
+}
+
 async function executeMainAgentDelegation(
   agent: DshAgent,
-  subagents: DshSubagentTreeWaiter | undefined,
+  subagents: DshSubagentRunner | undefined,
   args: Record<string, unknown> | undefined,
   signal: AbortSignal,
+  options: { readonly isolatedProviderExclude?: readonly string[] } = {},
 ): Promise<{ text: string; isError: boolean }> {
   const rawTask = typeof args?.task === 'string' ? args.task.trim() : ''
   if (!rawTask) {
     return { text: 'dsh_delegate requires a non-empty string "task" argument.', isError: true }
+  }
+  const rawContext = typeof args?.context === 'string' ? args.context.trim() : ''
+  const mode = args?.mode === 'isolated' ? 'isolated' : 'session'
+  if (mode === 'isolated') {
+    return await executeIsolatedDelegation(agent, subagents, rawTask, rawContext, signal, options.isolatedProviderExclude)
   }
   if (typeof agent.followup !== 'function' || typeof agent.whenIdle !== 'function') {
     return {
@@ -461,17 +609,7 @@ async function executeMainAgentDelegation(
       isError: true,
     }
   }
-
-  const rawContext = typeof args?.context === 'string' ? args.context.trim() : ''
-  const promptParts = [
-    '[Delegated from Web AI]',
-    'Execute the task below. You may decide whether to handle it directly or delegate to local subagents, wait for all work to finish, and respond with a clear final summary of results and any changed files.',
-    '',
-    rawTask,
-  ]
-  if (rawContext) {
-    promptParts.push('', 'Additional context:', rawContext)
-  }
+  const promptParts = buildDelegationPrompt(rawTask, rawContext)
 
   const startSeq = agent.session?.seq ?? 0
   let lastAssistantBlocks: readonly DshContentBlock[] | undefined
@@ -552,6 +690,7 @@ async function executeMainAgentDelegation(
 interface ActiveCall {
   readonly controller: AbortController
   readonly clientId: string
+  readonly sessionId?: string
 }
 
 interface ContextSnapshot {
@@ -683,6 +822,52 @@ export function attachToolBridge(
   // Async dsh_delegate jobs keyed by jobId.
   const delegateJobs = new Map<string, DelegateJob>()
 
+  /** All live root Agents that a webpage may explicitly bind to. */
+  const listRootAgents = (): readonly DshAgent[] => {
+    try {
+      return options.listAgents?.() ?? []
+    } catch {
+      return []
+    }
+  }
+
+  /** Resolve the Agent for a target session id, or the default active root when omitted. */
+  const resolveAgent = (targetSessionId?: string): DshAgent | undefined => {
+    if (targetSessionId) {
+      try {
+        const exact = options.getAgentById?.(targetSessionId)
+        if (exact) return exact
+      } catch {
+        // fall through to the active root
+      }
+    }
+    return options.getAgent?.()
+  }
+
+  const titleOf = (agent: DshAgent): string | undefined => {
+    try {
+      const title = options.sessionTitle?.get(agent.session)?.title
+      return typeof title === 'string' && title.trim() ? title.trim() : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Project one Agent into the wire SessionSummary shape. */
+  const toSessionSummary = (agent: DshAgent): SessionSummary => {
+    const title = titleOf(agent)
+    const cwd = agent.session?.header?.cwd
+    const summary: { sessionId: string; title?: string; cwd?: string; status?: string } = { sessionId: agent.id }
+    if (title !== undefined) summary.title = title
+    if (cwd !== undefined) summary.cwd = cwd
+    if (agent.status !== undefined) summary.status = agent.status
+    return summary
+  }
+
+  /** Snapshot cache key: one entry per client+tab, so switching the bound session in a tab diffs correctly. */
+  const snapshotKey = (clientId: string, tabId: number): string =>
+    clientId + '|' + tabId
+
   const isDenied = (name: string): boolean =>
     denyPatterns.some((pattern) => matchesPattern(name, pattern))
 
@@ -728,7 +913,9 @@ export function attachToolBridge(
     args: Record<string, unknown> | undefined,
   ): Promise<void> => {
     try {
-      const delegated = await executeMainAgentDelegation(agent, options.subagents, args, job.controller.signal)
+      const delegated = await executeMainAgentDelegation(agent, options.subagents, args, job.controller.signal, {
+        isolatedProviderExclude: options.isolatedProviderExclude,
+      })
       job.text = delegated.text
       job.isError = delegated.isError
       job.status = job.controller.signal.aborted ? 'cancelled' : 'completed'
@@ -824,7 +1011,9 @@ export function attachToolBridge(
     } catch {
       projectInstructions = undefined
     }
+    const sessionId = agent?.id
     const runtimeContext: RuntimeContextInfo = {
+      ...(sessionId === undefined ? {} : { sessionId }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(sandboxMode === undefined ? {} : { sandboxMode }),
       ...(approvalPolicy === undefined ? {} : { approvalPolicy }),
@@ -854,6 +1043,7 @@ export function attachToolBridge(
     const lines: string[] = []
     const p = prev.runtimeContext
     const n = next.runtimeContext
+    if (p.sessionId !== n.sessionId) lines.push('sessionId: ' + String(p.sessionId ?? '(none)') + ' -> ' + String(n.sessionId ?? '(none)'))
     if (p.cwd !== n.cwd) lines.push('cwd: ' + String(p.cwd ?? '(none)') + ' -> ' + String(n.cwd ?? '(none)'))
     if (p.sandboxMode !== n.sandboxMode) lines.push('sandboxMode: ' + String(p.sandboxMode ?? '-') + ' -> ' + String(n.sandboxMode ?? '-'))
     if (p.approvalPolicy !== n.approvalPolicy) lines.push('approvalPolicy: ' + String(p.approvalPolicy ?? '-') + ' -> ' + String(n.approvalPolicy ?? '-'))
@@ -874,17 +1064,17 @@ export function attachToolBridge(
   }
 
   const computeContextUpdate = async (
-    clientId: string,
+    key: string,
     agent: DshAgent | undefined,
   ): Promise<string | undefined> => {
     const current = await collectSnapshot(agent)
-    const previous = snapshots.get(clientId)
+    const previous = snapshots.get(key)
     if (previous === undefined) {
-      snapshots.set(clientId, current)
+      snapshots.set(key, current)
       return undefined
     }
     const diff = describeContextDiff(previous, current)
-    snapshots.set(clientId, current)
+    snapshots.set(key, current)
     return diff
   }
 
@@ -1033,10 +1223,10 @@ export function attachToolBridge(
 
   const unregList = gateway.handle<ToolsListParams, ToolsListResult>(
     'tools.list',
-    async (_params, clientId) => {
-      const agent = options.getAgent?.()
+    async (params, clientId) => {
+      const agent = resolveAgent(params?.targetSessionId)
       const snapshot = await collectSnapshot(agent)
-      snapshots.set(clientId, snapshot)
+      snapshots.set(snapshotKey(clientId, params.tabId), snapshot)
 
       // `run_code` is never exposed for direct top-level invocation: doing so on
       // an idle agent writes tool/ptc-dispatch-* outside an open turn and corrupts
@@ -1064,11 +1254,14 @@ export function attachToolBridge(
       }
       pushBuiltins()
 
+      const availableSessions = listRootAgents().map(toSessionSummary)
       return {
         tools: dedupeByName(toolsOut),
         runtimeContext: snapshot.runtimeContext,
         ...(snapshot.skills.length === 0 ? {} : { skills: snapshot.skills }),
         ...(snapshot.projectInstructions === undefined ? {} : { projectInstructions: snapshot.projectInstructions }),
+        ...(agent === undefined ? {} : { sessionInfo: toSessionSummary(agent) }),
+        ...(availableSessions.length === 0 ? {} : { availableSessions }),
       }
     },
   )
@@ -1100,7 +1293,7 @@ export function attachToolBridge(
         }
       }
 
-      const agent = options.getAgent?.()
+      const agent = resolveAgent(params.targetSessionId)
       if (!agent) {
         return {
           callId: params.callId,
@@ -1110,7 +1303,7 @@ export function attachToolBridge(
       }
 
       const controller = new AbortController()
-      activeCalls.set(params.callId, { controller, clientId })
+      activeCalls.set(params.callId, { controller, clientId, sessionId: agent.id })
 
       try {
         if (isAttachCall) {
@@ -1128,7 +1321,7 @@ export function attachToolBridge(
 
         if (isGetSkillCall) {
           const fetched = await executeGetSkill(agent, params.args, controller.signal)
-          const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+          const update = await computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
           return await finalizeResult(params.callId, fetched.text, fetched.isError, update)
         }
 
@@ -1143,7 +1336,7 @@ export function attachToolBridge(
             : 0
           await waitForJob(job, waitMs)
           const status = delegateStatusResult(job)
-          const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+          const update = await computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
           return await finalizeResult(params.callId, status.text, status.isError, update)
         }
 
@@ -1181,8 +1374,9 @@ export function attachToolBridge(
             options.subagents,
             params.args,
             controller.signal,
+            { isolatedProviderExclude: options.isolatedProviderExclude },
           )
-          const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+          const update = await computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
           return await finalizeResult(params.callId, delegated.text, delegated.isError, update)
         }
 
@@ -1214,7 +1408,7 @@ export function attachToolBridge(
         }
         const rawText = flattenContent(inner.content)
         const isError = Boolean(inner.isError)
-        const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+        const update = await computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
         return await finalizeResult(params.callId, rawText, isError, update)
       } catch (err) {
         return {
@@ -1245,7 +1439,9 @@ export function attachToolBridge(
       entry.controller.abort(new Error('Client disconnected'))
       activeCalls.delete(callId)
     }
-    snapshots.delete(clientId)
+    for (const key of [...snapshots.keys()]) {
+      if (key === clientId || key.startsWith(clientId + '|')) snapshots.delete(key)
+    }
   })
 
   return () => {

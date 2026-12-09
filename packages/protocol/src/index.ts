@@ -148,13 +148,25 @@ export interface ToolAttachment {
   readonly size: number
 }
 
+/** One live DSH session the webpage may explicitly bind to. */
+export interface SessionSummary {
+  readonly sessionId: string
+  readonly title?: string
+  readonly cwd?: string
+  readonly status?: string
+}
+
 export interface ToolsListParams {
   readonly siteId: SiteId
   readonly tabId: number
+  /** Bind to a specific live DSH root session; omit to follow the active session. */
+  readonly targetSessionId?: string
 }
 
 /** Live DSH runtime facts surfaced alongside the tool catalog. */
 export interface RuntimeContextInfo {
+  /** Id of the DSH session this context describes. */
+  readonly sessionId?: string
   readonly cwd?: string
   readonly sandboxMode?: string
   readonly approvalPolicy?: string
@@ -191,6 +203,10 @@ export interface ToolsListResult {
   readonly ptcTools?: readonly ExposedToolSchema[]
   /** Project instructions (AGENTS.md / CLAUDE.md) discovered from the session cwd. */
   readonly projectInstructions?: ProjectInstructions
+  /** Summary of the DSH session this tool list is bound to. */
+  readonly sessionInfo?: SessionSummary
+  /** All live DSH root sessions that a tab may bind to. */
+  readonly availableSessions?: readonly SessionSummary[]
 }
 
 export interface ToolCallParams {
@@ -199,6 +215,8 @@ export interface ToolCallParams {
   readonly args: Record<string, unknown>
   readonly siteId: SiteId
   readonly tabId: number
+  /** Bind to a specific live DSH root session; omit to follow the active session. */
+  readonly targetSessionId?: string
 }
 
 export interface ToolCallResult {
@@ -215,6 +233,8 @@ export interface ToolCallResult {
 
 export interface ToolAbortParams {
   readonly callId: string
+  /** Session the aborted call was targeting (advisory routing hint). */
+  readonly targetSessionId?: string
 }
 
 // --- Direction B: DSH -> Web AI Subagent ---

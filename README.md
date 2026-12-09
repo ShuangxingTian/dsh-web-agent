@@ -9,12 +9,14 @@
 - **零侵入挂载**：以标准 `dsh.bundle`（`cordis.patch.yml`）方式通过 `link:` 挂载到 DSH Profile，无需修改 `deepseek-harness` 源码。
 - **方向 A（网页 AI → DSH 本体）**：
   - 直接桥接 DSH 原生 `ctx.tools`（文件读写、检索、会话历史、Skill、终端等），自动截断超长输出并落盘 `spill`。
-  - 内置 **`dsh_delegate`** 主模型委派工具：网页端做决策，把复杂任务同步交给 DSH 主模型编排（由主模型自行决定是否调用本地子代理并汇总），再将过滤思考块后的最终结论回传网页端。
-  - 网页悬浮条支持实时红/绿连接灯、一键「注入工具」、`请求 / 自动` 审批切换、自由拖拽与滚动日志抽屉。
+  - 内置 **`dsh_delegate`** 双模式委派：`mode: 'session'`（默认，在当前绑定会话内多轮连续修改）与 `mode: 'isolated'`（基于绑定会话 cwd/权限/skills 派生一次性干净子 Agent，零污染主会话）；两者均支持 `async: true` + `dsh_delegate_status` 轮询、`dsh_delegate_cancel` 取消，可并发多个 isolated 任务。
+  - **多会话显式绑定与防串台**：每个网页标签页独立维护 `targetSessionId`（默认自动跟随活跃 DSH 会话，可手动锁定到指定会话，按 origin+pathname 持久化）；`tools.list` 返回 `sessionInfo` 与 `availableSessions`，切换会话自动触发 `contextUpdate` 并刷新 cwd / AGENTS.md / skills；结果回填前校验页面未切换对话，杜绝跨会话串台。
+  - **纯 CSS 消息折叠**：仅给桥接工具消息气泡外层打 `data-dsh-compact` 属性并用 CSS 压扁，绝不插入子节点、绝不改子节点 display，零闪烁；悬浮条可开关并持久化。
+  - 网页悬浮条支持实时红/绿连接灯、一键「注入工具」、`请求 / 只读 / 全权` 三档审批切换、会话绑定下拉（自动跟随 / 锁定指定会话）、自由拖拽与滚动日志抽屉。
 - **方向 B（DSH 本体 → 网页 AI）**：
   - 将网页端注册为外部 `SubagentProvider`（`web-ai` / `web_ai_subagent`），DSH 主模型可按任务级委派网页端完成架构评审或长上下文分析，避开高频 step 风控与系统提示词冲突。
 - **DSH 桌面端原生右侧栏面板**：
-  - 在 DSH 右侧栏起始页注册 **Web AI 桥接** 卡片（快捷键 `Ctrl+Shift+W`），点击即可查看本地网关连接状态、已打开标签页，并一键启动/聚焦 Gemini、ChatGPT、DeepSeek、Claude（直连本地控制接口，不消耗模型 token）。
+  - 在 DSH 右侧栏起始页注册 **Web AI 桥接** 卡片（快捷键 `Ctrl+Shift+W`），点击即可查看本地网关连接状态、活跃 DSH 会话（标题 + 工作区目录）与已打开标签页，并一键启动/聚焦 Gemini、ChatGPT、DeepSeek、Claude（直连本地控制接口，不消耗模型 token）。
 - **防冻结隔离浏览器**：
   - 默认启动独立 Edge/Chrome Profile，携带 `--disable-sync` 及防后台冻结/节流参数，避免标签页被系统休眠；重连或再次点击站点时优先聚焦已有标签页，保留当前对话与已选模型。
 
@@ -108,9 +110,8 @@ pnpm run typecheck
 
 # 运行单元测试
 node --test \
-  packages/dsh-plugin/test/bridge.test.mjs \
-  packages/browser-extension/test/prompt-builder.test.mjs \
-  packages/browser-extension/test/tool-parser.test.mjs
+  packages/dsh-plugin/test/*.test.mjs \
+  packages/browser-extension/test/*.test.mjs
 ```
 
 更多协议细节与架构演进见 [DESIGN.md](./DESIGN.md)。

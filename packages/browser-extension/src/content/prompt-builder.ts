@@ -166,10 +166,10 @@ export function buildToolsSystemPrompt(
   }
 
   lines.push('')
-  lines.push(
-    '说明：文件读写/搜索、终端、LSP、MCP 等本地任务统一通过 `dsh_delegate` 委派给 DSH 执行'
-      + '（长耗时任务传 async: true，并用 `dsh_delegate_status` 轮询）。',
-  )
+  lines.push('说明：文件读写/搜索、终端、LSP、MCP 等本地任务统一通过 dsh_delegate 委派给 DSH 执行：')
+  lines.push('- 只读调研 / 排查 / 单测构建等自包含任务：优先 mode: "isolated"（派生干净的一次性子会话，零污染主会话）；context 写清自包含背景。')
+  lines.push('- 同一模块连续迭代：用 mode: "session"（默认），并在 context 写上一条 dsh_delegate result 之后的新决策增量（2-5 行）。')
+  lines.push('- 长耗时任务（编译/仿真/综合等）传 async: true，并用 dsh_delegate_status 轮询（可选 wait_ms，最长 60000）；必要时 dsh_delegate_cancel 取消。')
 
   const skills = skillLines(result.skills)
   if (skills.length > 0) {

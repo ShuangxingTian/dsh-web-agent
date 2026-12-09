@@ -111,6 +111,7 @@ window.__ModuleLoader__.load({
 
       const connectedClients = (status && status.connectedClients) || [];
       const tabs = (status && status.tabs) || [];
+      const sessions = (status && status.sessions) || [];
       const isConnected = connectedClients.length > 0;
       const gatewayUrl = (status && status.gatewayUrl) || 'ws://127.0.0.1:18765';
 
@@ -304,6 +305,76 @@ window.__ModuleLoader__.load({
             );
           }),
         ),
+
+        // Active DSH sessions (bindable from the webpage floating bar)
+        h(
+          'div',
+          { style: { fontSize: '12px', fontWeight: 600, opacity: 0.8, marginBottom: '8px' } },
+          `活跃 DSH 会话 (${sessions.length})`,
+        ),
+        sessions.length === 0
+          ? h(
+              'div',
+              {
+                style: {
+                  padding: '10px',
+                  borderRadius: '8px',
+                  border: '1px dashed var(--color-border, rgba(128,128,128,0.28))',
+                  opacity: 0.65,
+                  fontSize: '12px',
+                  marginBottom: '16px',
+                },
+              },
+              '暂无活跃 DSH 会话。',
+            )
+          : h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '16px' } },
+              ...sessions.map((session) =>
+                h(
+                  'div',
+                  {
+                    key: session.sessionId,
+                    style: {
+                      padding: '8px 10px',
+                      borderRadius: '8px',
+                      border: '1px solid var(--color-border, rgba(128,128,128,0.2))',
+                      background: 'var(--color-bg-secondary, rgba(128,128,128,0.04))',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '2px',
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+                    h(
+                      'strong',
+                      { style: { fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                      session.title || session.sessionId,
+                    ),
+                    h(
+                      'span',
+                      { style: { fontSize: '11px', color: session.status === 'running' ? '#d29922' : '#2ea043' } },
+                      session.status || 'idle',
+                    ),
+                  ),
+                  h(
+                    'div',
+                    {
+                      style: {
+                        fontSize: '11px',
+                        opacity: 0.65,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      },
+                    },
+                    session.cwd || '(未知工作区)',
+                  ),
+                ),
+              ),
+            ),
 
         // Active tabs list
         h(

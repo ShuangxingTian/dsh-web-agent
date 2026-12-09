@@ -24,6 +24,7 @@ import {
   type PermissionMode,
   type ToolGroup,
 } from './tool-policy.js'
+import type { SessionSummary } from '@dsh-web-agent/protocol'
 
 export type BarStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
 
@@ -38,6 +39,7 @@ export interface FloatingBarCallbacks {
   onCyclePermissionMode: (mode: PermissionMode) => void
   onGroupsChanged: (groups: Record<ToolGroup, boolean>) => void
   onFoldProcessChange: (enabled: boolean) => void
+  onBindSession: (sessionId: string) => void
   onInjectTools: () => void
   onHandoff: () => void
   onReconnect: () => void
@@ -63,6 +65,8 @@ export interface FloatingBarHandle {
   getFoldProcess(): boolean
   /** Current UI theme. */
   getTheme(): FloatingBarTheme
+  /** Update the bound-session label, selector options, and current selection. */
+  setSessions(info: SessionSummary | undefined, available: readonly SessionSummary[], selectedId: string): void
   /** Show the pending tool list (with optional purpose), expand the drawer and show the count badge. */
   showPendingApproval(items: readonly PendingItem[]): void
   /** Hide the pending section and badge (also collapses the drawer). */
@@ -220,11 +224,11 @@ export function createFloatingBar(
       button.perm-ask { background: rgba(210,153,34,0.18); border-color: #d29922; color: var(--fg); }
       button.perm-readonly { background: rgba(56,139,253,0.18); border-color: #388bfd; color: var(--fg); }
       button.perm-full { background: #1d6f42; border-color: #2ea043; color: #fff; }
-      .groups { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
-      .groups-title { width: 100%; font-size: 10px; color: var(--muted); }
+      .perm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+      .groups { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+      .groups-title { font-size: 10px; color: var(--muted); }
       .group-pill { font-size: 10px; padding: 2px 7px; opacity: 0.5; }
       .group-pill.on { opacity: 1; background: #1d6f42; border-color: #2ea043; color: #fff; }
-      .fold-row { margin-top: 6px; display: flex; }
       button.danger { background: #da3633; border-color: #f85149; color: #fff; font-weight: 600; }
       button.danger:hover { background: #b62324; }
       .icon-btn { padding: 4px 7px; }
@@ -251,9 +255,12 @@ export function createFloatingBar(
 
       .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
       .head-main { min-width: 0; }
-      .site { font-weight: 600; font-size: 12px; opacity: 0.95; }
+      .site { font-weight: 600; font-size: 12px; opacity: 0.95; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .drawer-status { margin-top: 2px; font-size: 11px; color: var(--muted); word-break: break-word; }
       #clear { flex: 0 0 auto; padding: 2px 8px; font-size: 11px; }
+      .bind-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+      .bind-label { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
+      #session-select { flex: 1 1 auto; min-width: 0; font: 11px/1.3 inherit; color: var(--fg); background: var(--btn-bg); border: 1px solid var(--btn-border); border-radius: 8px; padding: 3px 6px; max-width: 100%; }
 
       .pending {
         margin-top: 8px; padding: 8px; border-radius: 8px;
@@ -289,13 +296,20 @@ export function createFloatingBar(
       <div class="drawer" id="drawer">
         <div class="drawer-head">
           <div class="head-main">
-            <div class="site">DSH · ${siteName}</div>
+            <div class="site" id="site-label">DSH · ${siteName}</div>
             <div class="drawer-status" id="drawer-status">空闲</div>
           </div>
           <button id="clear">清空</button>
         </div>
+        <div class="bind-row">
+          <span class="bind-label">绑定会话</span>
+          <select id="session-select" title="选择要绑定的 DSH 会话；自动跟随 = 当前活跃会话"></select>
+        </div>
+        <div class="perm-head">
+          <span class="groups-title" id="groups-title">DSH 工具权限</span>
+          <button id="fold-toggle" class="group-pill on" title="切换是否自动折叠工具调用/回填/注入过程">折叠: 开</button>
+        </div>
         <div class="groups" id="groups"></div>
-        <div class="fold-row"><button id="fold-toggle" class="group-pill on" title="切换是否自动折叠工具调用/回填/注入过程">折叠过程: 开</button></div>
         <div class="pending hidden" id="pending">
           <div class="pending-title" id="pending-title">待执行 0 个工具</div>
           <div class="tags" id="pending-tags"></div>
@@ -333,11 +347,17 @@ export function createFloatingBar(
   const logsEl = q<HTMLDivElement>('logs')
   const groupsEl = q<HTMLDivElement>('groups')
   const foldToggle = q<HTMLButtonElement>('fold-toggle')
+  const siteLabel = q<HTMLDivElement>('site-label')
+  const sessionSelect = q<HTMLSelectElement>('session-select')
 
   const logs: LogEntry[] = []
   let permissionMode: PermissionMode = 'ask'
   let groups: Record<ToolGroup, boolean> = { ...DEFAULT_ENABLED_GROUPS }
   let foldProcess = true
+  let sessionInfo: SessionSummary | undefined
+  let availableSessions: readonly SessionSummary[] = []
+  let selectedSessionId = ''
+  let connectedState = false
   let drawerOpen = false
   let pending: readonly PendingItem[] = []
   let currentLeft = MARGIN
@@ -394,16 +414,14 @@ export function createFloatingBar(
   // ---------------------------------------------------------------------
   const renderGroups = (): void => {
     groupsEl.replaceChildren()
-    const title = document.createElement('span')
-    title.className = 'groups-title'
-    title.textContent = '工具分组'
-    groupsEl.append(title)
     for (const group of TOOL_GROUPS) {
       const btn = document.createElement('button')
       btn.className = 'group-pill' + (groups[group] ? ' on' : '')
       btn.dataset.group = group
       btn.textContent = GROUP_LABELS[group]
-      btn.title = '点击切换「' + GROUP_LABELS[group] + '」分组'
+      btn.title = group === 'attach'
+        ? '允许附加本地图片或文件到对话'
+        : '点击切换「' + GROUP_LABELS[group] + '」分组'
       btn.addEventListener('click', () => {
         groups = { ...groups, [group]: !groups[group] }
         renderGroups()
@@ -440,7 +458,7 @@ export function createFloatingBar(
   // ---------------------------------------------------------------------
   const applyFold = (enabled: boolean): void => {
     foldProcess = enabled
-    foldToggle.textContent = '折叠过程: ' + (enabled ? '开' : '关')
+    foldToggle.textContent = '折叠: ' + (enabled ? '开' : '关')
     foldToggle.classList.toggle('on', enabled)
     foldToggle.title = enabled ? '当前已开启自动折叠，点击关闭' : '当前已关闭自动折叠，点击开启'
     try {
@@ -549,9 +567,25 @@ export function createFloatingBar(
     }
   }
 
+  function workspaceName(cwd: string | undefined): string {
+    if (!cwd) return ''
+    const parts = cwd.replace(/\\/g, '/').split('/').filter(Boolean)
+    return parts.length > 0 ? parts[parts.length - 1] : ''
+  }
+
+  const sessionLabel = (): string => {
+    const title = sessionInfo?.title?.trim()
+    const ws = workspaceName(sessionInfo?.cwd)
+    const base = title
+      ? title + (ws ? '（' + ws + '）' : '')
+      : (ws ? siteName + '（' + ws + '）' : siteName)
+    return selectedSessionId ? base : '自动跟随 · ' + base
+  }
+
   const setConnected = (connected: boolean): void => {
+    connectedState = connected
     connDot.style.background = connected ? CONNECTED_COLOR : DISCONNECTED_COLOR
-    connDot.title = connected ? '已连接 DSH · 点击重连' : '未连接 DSH · 点击重连'
+    connDot.title = (connected ? '已连接 DSH' : '未连接 DSH') + ' · ' + sessionLabel() + ' · 点击重连'
     connDot.setAttribute('aria-label', connDot.title)
     if (connected) stopPulse()
   }
@@ -775,6 +809,67 @@ export function createFloatingBar(
   }
 
   // ---------------------------------------------------------------------
+  // Session binding (per-tab, persisted by the content script)
+  // ---------------------------------------------------------------------
+  function updateSiteLabel(): void {
+    const title = sessionInfo?.title?.trim()
+    const ws = workspaceName(sessionInfo?.cwd)
+    if (title && ws) siteLabel.textContent = 'DSH · ' + title + '（' + ws + '）'
+    else if (title) siteLabel.textContent = 'DSH · ' + title
+    else if (ws) siteLabel.textContent = 'DSH · ' + siteName + '（' + ws + '）'
+    else siteLabel.textContent = 'DSH · ' + siteName
+    siteLabel.title = siteLabel.textContent
+  }
+
+  function renderSessionSelect(): void {
+    sessionSelect.replaceChildren()
+    const auto = document.createElement('option')
+    auto.value = ''
+    auto.textContent = '自动跟随'
+    sessionSelect.append(auto)
+    for (const s of availableSessions) {
+      const opt = document.createElement('option')
+      opt.value = s.sessionId
+      const t = s.title?.trim()
+      const ws = workspaceName(s.cwd)
+      opt.textContent = (t || s.sessionId) + (ws ? '（' + ws + '）' : '')
+      sessionSelect.append(opt)
+    }
+    if (selectedSessionId && !availableSessions.some((s) => s.sessionId === selectedSessionId)) {
+      const opt = document.createElement('option')
+      opt.value = selectedSessionId
+      opt.textContent = selectedSessionId + '（未在列表）'
+      sessionSelect.append(opt)
+    }
+    sessionSelect.value = selectedSessionId
+  }
+
+  const setSessions = (
+    info: SessionSummary | undefined,
+    available: readonly SessionSummary[],
+    selectedId: string,
+  ): void => {
+    sessionInfo = info
+    availableSessions = [...available]
+    selectedSessionId = selectedId || ''
+    updateSiteLabel()
+    renderSessionSelect()
+    setConnected(connectedState)
+  }
+
+  sessionSelect.addEventListener('change', () => {
+    selectedSessionId = sessionSelect.value
+    updateSiteLabel()
+    setConnected(connectedState)
+    try {
+      callbacks.onBindSession(sessionSelect.value)
+    } catch {
+      // ignore
+    }
+  })
+  renderSessionSelect()
+
+  // ---------------------------------------------------------------------
   // Initial placement
   // ---------------------------------------------------------------------
   let storedLeft: number | null = null
@@ -813,6 +908,7 @@ export function createFloatingBar(
     getEnabledGroups: () => ({ ...groups }),
     getFoldProcess: () => foldProcess,
     getTheme: () => theme,
+    setSessions,
     showPendingApproval,
     hidePendingApproval,
   }

@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type {
+  SessionSummary,
   SiteId,
   TabRegisterParams,
   TabStateEvent,
@@ -23,7 +24,9 @@ import {
   type DshAgent,
   type DshApprovalService,
   type DshSandboxPolicyService,
+  type DshSessionTitleService,
   type DshSkillsService,
+  type DshSubagentRunner,
   type DshSystemPromptService,
   type DshToolRegistration,
   type DshToolsService,
@@ -78,6 +81,8 @@ export interface CordisLikeContext {
   readonly agents?: {
     currentInitiator?(): DshAgent | undefined
     list?(): readonly DshAgent[]
+    roots?(): readonly DshAgent[]
+    get?(sessionId: string): DshAgent | undefined
   }
   get?(name: string): unknown
   effect(callback: () => void | (() => void | Promise<void>)): unknown
@@ -97,10 +102,18 @@ export interface WebAiBridgeService {
 export const name = 'dsh-web-agent'
 export const inject = ['tools', 'subagents', 'agents'] as const
 
-/** Resolve the active Agent that should authorize Direction A tool calls. */
-function resolveAgentFromContext(ctx: CordisLikeContext): DshAgent | undefined {
+/** Resolve the Agent that should authorize Direction A tool calls for one target session. */
+function resolveAgentFromContext(ctx: CordisLikeContext, targetSessionId?: string): DshAgent | undefined {
   const agents = ctx.agents ?? (ctx.get?.('agents') as CordisLikeContext['agents'])
   if (!agents) return undefined
+  if (targetSessionId) {
+    try {
+      const exact = agents.get?.(targetSessionId)
+      if (exact) return exact
+    } catch {
+      // fall through to the active root
+    }
+  }
   try {
     const initiator = agents.currentInitiator?.()
     if (initiator) return initiator
@@ -118,12 +131,51 @@ function resolveAgentFromContext(ctx: CordisLikeContext): DshAgent | undefined {
         if (record.isRoot === false) return false
         return true
       })
+      const running = roots.filter((agent) => agent.status === 'running')
+      if (running.length > 0) return running[running.length - 1]
       return roots.length > 0 ? roots[roots.length - 1] : list[list.length - 1]
     }
   } catch {
     // ignore: agent registry unavailable
   }
   return undefined
+}
+
+/** All live root Agents (bindable DSH sessions) from the registry. */
+function listRootAgents(ctx: CordisLikeContext): readonly DshAgent[] {
+  const agents = ctx.agents ?? (ctx.get?.('agents') as CordisLikeContext['agents'])
+  if (!agents) return []
+  try {
+    if (typeof agents.roots === 'function') return agents.roots()
+    const list = [...(agents.list?.() ?? [])]
+    return list.filter((agent) => {
+      const record = agent as unknown as Record<string, unknown>
+      if (record.parentId !== undefined && record.parentId !== null) return false
+      if (record.isRoot === false) return false
+      return true
+    })
+  } catch {
+    return []
+  }
+}
+
+function summarizeSessions(ctx: CordisLikeContext): SessionSummary[] {
+  const titleSvc = ctx.get?.('sessionTitle') as DshSessionTitleService | undefined
+  return listRootAgents(ctx).map((agent) => {
+    const summary: { sessionId: string; title?: string; cwd?: string; status?: string } = { sessionId: agent.id }
+    let title: string | undefined
+    try {
+      const t = titleSvc?.get(agent.session)?.title
+      if (typeof t === 'string' && t.trim()) title = t.trim()
+    } catch {
+      title = undefined
+    }
+    if (title !== undefined) summary.title = title
+    const cwd = agent.session?.header?.cwd
+    if (cwd !== undefined) summary.cwd = cwd
+    if (agent.status !== undefined) summary.status = agent.status
+    return summary
+  })
 }
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -192,7 +244,11 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         denyTools,
         maxResultChars: config.maxResultChars,
         getAgent: () => resolveAgentFromContext(ctx),
-        subagents: ctx.subagents as { waitForTreeWork?(agent: DshAgent): Promise<boolean> } | undefined,
+        listAgents: () => listRootAgents(ctx),
+        getAgentById: (sessionId) => resolveAgentFromContext(ctx, sessionId),
+        sessionTitle: ctx.get?.('sessionTitle') as DshSessionTitleService | undefined,
+        subagents: ctx.subagents as DshSubagentRunner | undefined,
+        isolatedProviderExclude: [config.subagentProviderName ?? 'web-ai'],
         skills: ctx.get?.('skills') as DshSkillsService | undefined,
         sandboxPolicy: ctx.get?.('sandboxPolicy') as DshSandboxPolicyService | undefined,
         approval: ctx.get?.('approval') as DshApprovalService | undefined,
@@ -248,6 +304,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         url: t.url,
         status: t.status,
       })),
+      sessions: summarizeSessions(ctx),
     }
   }
 

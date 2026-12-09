@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   DEFAULT_ENABLED_GROUPS,
+  GROUP_LABELS,
   TOP_LEVEL_READONLY_TOOLS,
+  TOOL_GROUPS,
   filterToolsByGroups,
   groupBlockReason,
   isReadonlyRunCode,
@@ -85,4 +87,9 @@ test('TOP_LEVEL_READONLY_TOOLS advertises the attach/skill bridge tools', () => 
   assert.ok(TOP_LEVEL_READONLY_TOOLS.includes('dsh_attach_file'))
   assert.ok(TOP_LEVEL_READONLY_TOOLS.includes('dsh_get_skill'))
   assert.ok(TOP_LEVEL_READONLY_TOOLS.includes('dsh_delegate_status'))
+})
+
+test('tool group labels: 6 pills in order with 图片 for attachment', () => {
+  assert.deepEqual([...TOOL_GROUPS], ['file', 'terminal', 'lsp', 'mcp', 'delegate', 'attach'])
+  assert.deepEqual(TOOL_GROUPS.map((g) => GROUP_LABELS[g]), ['文件', '终端', 'LSP', 'MCP', '委派', '图片'])
 })

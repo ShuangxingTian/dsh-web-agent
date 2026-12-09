@@ -99,6 +99,23 @@ function bootstrapContentScript(): void {
   const processedKeys = new Set<string>()
   let preexistingMessageId = ''
   let compactor: MessageCompactorHandle | null = null
+  // Per-tab explicit DSH session binding ('' = auto-follow the active session).
+  let targetSessionId = ''
+  const bindStorageKey = 'dsh_target_session:' + window.location.origin + window.location.pathname
+  const persistBinding = (sessionId: string): void => {
+    try {
+      void chrome.storage.local.set({ [bindStorageKey]: sessionId }).catch(() => undefined)
+    } catch {
+      // storage unavailable
+    }
+  }
+  void chrome.storage.local
+    .get(bindStorageKey)
+    .then((stored) => {
+      const value = (stored as Record<string, unknown>)[bindStorageKey]
+      if (typeof value === 'string') targetSessionId = value
+    })
+    .catch(() => undefined)
 
   const reportState = (status: TabStatus, reason?: string): void => {
     void chrome.runtime.sendMessage({
@@ -129,6 +146,7 @@ function bootstrapContentScript(): void {
   async function executeDirectionACalls(calls: readonly ParsedWebToolCall[]): Promise<void> {
     if (runningDirectionA || calls.length === 0) return
     runningDirectionA = true
+    const originPathname = window.location.pathname
     ui.hidePendingApproval()
     reportState('busy')
 
@@ -161,6 +179,7 @@ function bootstrapContentScript(): void {
             name: call.name,
             args: call.arguments,
             siteId: adapter.id,
+            ...(targetSessionId ? { targetSessionId } : {}),
           },
         })
         ui.setExecuting(false)
@@ -180,7 +199,9 @@ function bootstrapContentScript(): void {
         }
 
         const attachments = res.ok && res.result ? res.result.attachments : undefined
-        if (attachments && attachments.length > 0) {
+        if (attachments && attachments.length > 0 && window.location.pathname !== originPathname) {
+          ui.appendLog('⚠ 页面已切换对话，跳过附件回填', 'warn')
+        } else if (attachments && attachments.length > 0) {
           if (adapter.attachFiles) {
             try {
               const files = attachments.map(base64ToFile)
@@ -217,6 +238,14 @@ function bootstrapContentScript(): void {
         return
       }
 
+      // Anti-crosstalk: if the user switched conversations mid-flight, never
+      // inject the stale result into a different chat.
+      if (window.location.pathname !== originPathname) {
+        ui.appendLog('⚠ 检测到已切换对话，已中止结果回填', 'warn')
+        ui.setStatus('已切换对话，回填中止', 'warn', false)
+        return
+      }
+
       const reply = formatToolResultsForWeb(results)
       await adapter.fillPrompt(reply)
       await sleep(500)
@@ -245,28 +274,14 @@ function bootstrapContentScript(): void {
     onFoldProcessChange(enabled) {
       compactor?.setEnabled(enabled)
     },
+    onBindSession(sessionId) {
+      targetSessionId = sessionId || ''
+      persistBinding(targetSessionId)
+      ui.appendLog(targetSessionId ? '已绑定 DSH 会话 ' + targetSessionId : '已切换为自动跟随活跃会话', 'idle')
+      void fetchToolsList(false)
+    },
     onInjectTools() {
-      ui.setStatus('正在拉取工具...', 'busy')
-      void chrome.runtime
-        .sendMessage<{ ok: boolean; result?: ToolsListResult; error?: string }>({
-          type: 'content:tools.list',
-          payload: { siteId: adapter.id },
-        })
-        .then(async (res) => {
-          if (!res.ok || !res.result) {
-            if (res.error?.includes('WebSocket not connected')) ui.setConnected(false)
-            ui.setStatus(res.error ?? '未连接网关', 'error')
-            return
-          }
-          ui.setConnected(true)
-          const groups = ui.getEnabledGroups()
-          const filtered: ToolsListResult = {
-            ...res.result,
-            tools: filterToolsByGroups(res.result.tools ?? [], groups),
-          }
-          await adapter.fillPrompt(buildToolsSystemPrompt(filtered))
-          ui.setStatus(`已注入 ${filtered.tools.length} 个工具`, 'idle')
-        })
+      void fetchToolsList(true)
     },
     onHandoff() {
       void adapter
@@ -294,7 +309,7 @@ function bootstrapContentScript(): void {
       abortRequested = true
       ui.setStatus('正在中断工具执行...', 'warn', false)
       void chrome.runtime
-        .sendMessage({ type: 'content:tools.abort', payload: { callId } })
+        .sendMessage({ type: 'content:tools.abort', payload: { callId, ...(targetSessionId ? { targetSessionId } : {}) } })
         .catch(() => undefined)
     },
     onApprovePending() {
@@ -312,6 +327,39 @@ function bootstrapContentScript(): void {
   // Default to "not connected" until the background confirms the real WS state
   // via the tab-register response or a bg:connection_state push.
   ui.setConnected(false)
+
+  /** Fetch the tool catalog for the current binding; optionally inject the prompt. */
+  async function fetchToolsList(fill: boolean): Promise<void> {
+    ui.setStatus('正在拉取工具...', 'busy')
+    try {
+      const res = await chrome.runtime.sendMessage<{ ok: boolean; result?: ToolsListResult; error?: string }>({
+        type: 'content:tools.list',
+        payload: { siteId: adapter.id, ...(targetSessionId ? { targetSessionId } : {}) },
+      })
+      if (!res.ok || !res.result) {
+        if (res.error?.includes('WebSocket not connected')) ui.setConnected(false)
+        ui.setStatus(res.error ?? '未连接网关', 'error')
+        return
+      }
+      ui.setConnected(true)
+      ui.setSessions(res.result.sessionInfo, res.result.availableSessions ?? [], targetSessionId)
+      const groups = ui.getEnabledGroups()
+      const filtered: ToolsListResult = {
+        ...res.result,
+        tools: filterToolsByGroups(res.result.tools ?? [], groups),
+      }
+      if (fill) {
+        await adapter.fillPrompt(buildToolsSystemPrompt(filtered))
+        ui.setStatus('已注入 ' + filtered.tools.length + ' 个工具', 'idle')
+      } else {
+        const info = res.result.sessionInfo
+        const label = info?.title || info?.cwd || '活跃会话'
+        ui.setStatus('已绑定：' + label, 'idle')
+      }
+    } catch (err) {
+      ui.setStatus(err instanceof Error ? err.message : '拉取工具失败', 'error')
+    }
+  }
 
   // Pure-CSS, zero-flicker compaction of bridge-protocol messages (tool calls /
   // results / injected prompt). Only sets data-dsh-compact on the bubble itself.

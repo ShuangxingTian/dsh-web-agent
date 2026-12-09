@@ -196,3 +196,14 @@ test('buildToolsSystemPrompt never renders presentationMode in the runtime conte
   assert.ok(!prompt.includes('presentationMode'), 'presentationMode must never appear')
   assert.ok(!prompt.includes('工具呈现模式'), 'presentationMode label must never appear')
 })
+
+test('buildToolsSystemPrompt explains dsh_delegate session vs isolated modes', () => {
+  const prompt = buildToolsSystemPrompt([{ name: 'read', description: 'Read a file.', parameters: { type: 'object', properties: {} } }])
+  assert.ok(prompt.includes('dsh_delegate'))
+  assert.ok(prompt.includes('mode: "isolated"'), 'isolated mode guidance present')
+  assert.ok(prompt.includes('mode: "session"'), 'session mode guidance present')
+  assert.ok(prompt.includes('零污染'), 'isolated zero-pollution wording present')
+  assert.ok(prompt.includes('新决策增量'), 'session delta-brief wording present')
+  assert.ok(prompt.includes('async: true'))
+  assert.ok(prompt.includes('dsh_delegate_status'))
+})

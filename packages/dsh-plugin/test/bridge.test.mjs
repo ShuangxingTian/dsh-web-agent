@@ -61,11 +61,13 @@ function createHarness(config = {}, tools = makeMockTools([
 ]), services = {}) {
   let cleanupEffect = null
   let registeredProvider = null
-  const defaultAgent = services.agent ?? {
+  const baseAgent = services.agent ?? {
     id: 'agent-1',
     status: 'idle',
-    session: { header: { cwd: 'D:/proj' } },
+    session: { id: 'agent-1', header: { cwd: 'D:/proj' } },
   }
+  const agentList = [...(services.agents ?? [baseAgent])]
+  const defaultAgent = services.agent ?? agentList[0]
   const service = apply(
     {
       tools,
@@ -76,10 +78,14 @@ function createHarness(config = {}, tools = makeMockTools([
             registeredProvider = null
           }
         },
+        ...(services.subagentRunner ?? {}),
       },
       agents: {
-        currentInitiator: () => defaultAgent,
-        list: () => [defaultAgent],
+        currentInitiator: () => services.initiator ?? defaultAgent,
+        list: () => agentList,
+        roots: () => services.rootAgents ?? agentList,
+        get: (id) => agentList.find((a) => a.id === id)
+          ?? (services.getAgentById ? services.getAgentById(id) : undefined),
       },
       get: (name) => services[name],
       effect: (cb) => {
@@ -812,5 +818,158 @@ test('dsh_attach_file returns attachment metadata and rejects missing/oversize',
   } finally {
     await harness.cleanup()
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 16. Multi-session routing: targetSessionId, sessionInfo, availableSessions,
+//     and a session switch produces a contextUpdate diff for that tab.
+// ---------------------------------------------------------------------------
+test('tools.list routes by targetSessionId and switching sessions triggers contextUpdate', async () => {
+  const agentA = { id: 'sess-A', status: 'idle', session: { id: 'sess-A', header: { cwd: 'D:/alpha' } } }
+  const agentB = { id: 'sess-B', status: 'running', session: { id: 'sess-B', header: { cwd: 'D:/beta' } } }
+  const sessionTitle = {
+    get: (session) => session?.id === 'sess-A'
+      ? { title: 'Alpha 会话' }
+      : session?.id === 'sess-B' ? { title: 'Beta 会话' } : undefined,
+  }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools, { agents: [agentA, agentB], agent: agentA, sessionTitle })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-route' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+
+    const def = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    assert.equal(def.sessionInfo.sessionId, 'sess-A')
+    assert.equal(def.sessionInfo.title, 'Alpha 会话')
+    assert.equal(def.runtimeContext.sessionId, 'sess-A')
+    assert.equal(def.runtimeContext.cwd, 'D:/alpha')
+    assert.ok(Array.isArray(def.availableSessions) && def.availableSessions.length === 2)
+    const b = def.availableSessions.find((s) => s.sessionId === 'sess-B')
+    assert.ok(b)
+    assert.equal(b.cwd, 'D:/beta')
+    assert.equal(b.status, 'running')
+
+    // Switching the bound session on this tab must surface a contextUpdate diff.
+    const callB = await ext.sendReq('tools.call', {
+      callId: 'c-switch',
+      name: 'read',
+      args: { path: 'x' },
+      siteId: 'gemini',
+      tabId: 42,
+      targetSessionId: 'sess-B',
+    })
+    assert.equal(callB.isError, false)
+    assert.ok(typeof callB.contextUpdate === 'string', 'expected contextUpdate on session switch')
+    assert.ok(callB.contextUpdate.includes('sess-B'), String(callB.contextUpdate))
+    assert.ok(callB.contextUpdate.includes('D:/beta'), String(callB.contextUpdate))
+
+    const listB = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42, targetSessionId: 'sess-B' })
+    assert.equal(listB.sessionInfo.sessionId, 'sess-B')
+    assert.equal(listB.runtimeContext.cwd, 'D:/beta')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 17. dsh_delegate mode='isolated' derives a clean one-shot child and disposes.
+// ---------------------------------------------------------------------------
+test('dsh_delegate mode isolated derives a clean one-shot child and returns its text', async () => {
+  let disposed = 0
+  let started = null
+  const subagentRunner = {
+    list: () => ['web-ai', 'spawn'],
+    getProvider: (name) => ({ name, inheritsParentContext: name !== 'spawn' }),
+    start: async (name, request) => {
+      started = { name, request }
+      return {
+        id: 'child-1',
+        localAgent: { id: 'child-1' },
+        result: Promise.resolve({ output: [{ type: 'text', text: 'ISOLATED-OK' }], stopReason: 'completed' }),
+        dispose: async () => { disposed += 1 },
+      }
+    },
+  }
+  const agent = { id: 'sess-A', status: 'idle', session: { id: 'sess-A', header: { cwd: 'D:/alpha' } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent, subagentRunner })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-iso' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const res = await ext.sendReq('tools.call', {
+      callId: 'd-iso',
+      name: 'dsh_delegate',
+      args: { task: 'research something', mode: 'isolated' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(res.isError, false)
+    assert.match(String(res.content), /ISOLATED-OK/)
+    assert.ok(started, 'subagents.start should have been called')
+    assert.equal(started.name, 'spawn')
+    assert.equal(started.request.parent.id, 'sess-A')
+    assert.equal(disposed, 1, 'isolated run must be disposed exactly once')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 18. dsh_delegate mode='isolated' async job supports cancel and disposal.
+// ---------------------------------------------------------------------------
+test('dsh_delegate isolated async job can be cancelled and releases its run', async () => {
+  let disposed = 0
+  const subagentRunner = {
+    list: () => ['spawn'],
+    getProvider: () => ({ name: 'spawn', inheritsParentContext: false }),
+    start: async (name, request) => ({
+      id: 'child-x',
+      result: new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ output: [{ type: 'text', text: 'LATE' }], stopReason: 'completed' }), 5000)
+        request.signal.addEventListener('abort', () => {
+          clearTimeout(timer)
+          resolve({ output: [], stopReason: 'aborted' })
+        }, { once: true })
+      }),
+      dispose: async () => { disposed += 1 },
+    }),
+  }
+  const agent = { id: 'sess-A', status: 'idle', session: { id: 'sess-A', header: { cwd: 'D:/alpha' } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent, subagentRunner })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-iso-async' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const start = await ext.sendReq('tools.call', {
+      callId: 'a1',
+      name: 'dsh_delegate',
+      args: { task: 'long isolated', mode: 'isolated', async: true },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    const jobId = JSON.parse(start.content).jobId
+    assert.ok(jobId)
+    const cancelled = await ext.sendReq('tools.call', {
+      callId: 'a2',
+      name: 'dsh_delegate_cancel',
+      args: { job_id: jobId },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(JSON.parse(cancelled.content).status, 'cancelled')
+    await sleep(120)
+    assert.ok(disposed >= 1, 'cancelled isolated run must be disposed')
+    ext.close()
+  } finally {
+    await harness.cleanup()
   }
 })
