@@ -24,12 +24,19 @@
           - user_terminal_*
           - job_*
           - dsh_delegate
+          - dsh_delegate_status
+          - dsh_delegate_cancel
           - dsh_get_skill
-          - run_code
+          - dsh_attach_file
+          # run_code deliberately omitted: calling it directly from a web AI
+          # session writes tool/ptc-dispatch-start outside an open turn and
+          # corrupts the DSH session. Internal tools are reached via dsh_delegate.
           - skill*
           - load_skill*
+          # LSP registers the single tool `lsp`; MCP tools are `mcp__<server>__<raw>`.
           - lsp*
           - mcp_*
+          - mcp__*
     - id: web-ai-subagent
       name: '@deepseek-ai/dsh-tool-subagent'
       config:

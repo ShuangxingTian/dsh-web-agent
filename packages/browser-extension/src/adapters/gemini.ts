@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   'div.ql-editor[contenteditable="true"]',
@@ -61,6 +61,10 @@ export const geminiAdapter: SiteAdapter = {
     await setPromptText(match.element, text)
   },
 
+  async attachFiles(files: File[]): Promise<boolean> {
+    return attachFilesToSite(files, PROMPT_SELECTORS)
+  },
+
   async submit(): Promise<void> {
     const match = queryFirst<HTMLButtonElement>(SUBMIT_SELECTORS)
     if (!match) {
@@ -80,6 +84,17 @@ export const geminiAdapter: SiteAdapter = {
       throw new Error('SELECTOR_BROKEN: Gemini new chat button not found')
     }
     match.element.click()
+  },
+
+  getMessageElements(): { element: HTMLElement; role: 'user' | 'assistant' }[] {
+    const out: { element: HTMLElement; role: 'user' | 'assistant' }[] = []
+    for (const el of document.querySelectorAll<HTMLElement>('model-response')) {
+      out.push({ element: el, role: 'assistant' })
+    }
+    for (const el of document.querySelectorAll<HTMLElement>('user-query, .user-query-container')) {
+      out.push({ element: el, role: 'user' })
+    }
+    return out
   },
 
   readLatestResponse(): LatestResponseSnapshot | null {

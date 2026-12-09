@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   'textarea#chat-input',
@@ -67,6 +67,10 @@ export const deepseekAdapter: SiteAdapter = {
     }
   },
 
+  async attachFiles(files: File[]): Promise<boolean> {
+    return attachFilesToSite(files, PROMPT_SELECTORS)
+  },
+
   async submit(): Promise<void> {
     const match = queryFirst<HTMLElement>(SUBMIT_SELECTORS)
     if (!match) throw new Error('SELECTOR_BROKEN: DeepSeek send button not found')
@@ -81,6 +85,17 @@ export const deepseekAdapter: SiteAdapter = {
     const match = queryFirst<HTMLElement>(NEW_CHAT_SELECTORS)
     if (!match) throw new Error('SELECTOR_BROKEN: DeepSeek new chat button not found')
     match.element.click()
+  },
+
+  getMessageElements(): { element: HTMLElement; role: 'user' | 'assistant' }[] {
+    const out: { element: HTMLElement; role: 'user' | 'assistant' }[] = []
+    for (const el of document.querySelectorAll<HTMLElement>('.ds-markdown')) {
+      out.push({ element: el, role: 'assistant' })
+    }
+    for (const el of document.querySelectorAll<HTMLElement>('.ds-user-message, [data-role="user"]')) {
+      out.push({ element: el, role: 'user' })
+    }
+    return out
   },
 
   readLatestResponse(): LatestResponseSnapshot | null {

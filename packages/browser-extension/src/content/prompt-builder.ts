@@ -99,7 +99,6 @@ function runtimeContextLines(context: RuntimeContextInfo | undefined): string[] 
   if (context.cwd) lines.push('- 工作目录 (cwd)：' + context.cwd)
   if (context.sandboxMode) lines.push('- 文件沙箱策略 (sandboxMode)：' + context.sandboxMode)
   if (context.approvalPolicy) lines.push('- 审批策略 (approvalPolicy)：' + context.approvalPolicy)
-  if (context.presentationMode) lines.push('- 工具呈现模式 (presentationMode)：' + context.presentationMode)
   return lines
 }
 
@@ -115,7 +114,7 @@ function skillLines(skills: readonly SkillCatalogEntry[] | undefined): string[] 
  * (or, for backward compatibility, a bare ExposedToolSchema array).
  *
  * Sections: (1) bridge call protocol, (2) DSH runtime context,
- * (3) directly callable tools (+ PTC run_code guide when ptcTools exist),
+ * (3) directly callable tools (+ one-line delegation note),
  * (4) DSH skills catalog.
  */
 export function buildToolsSystemPrompt(
@@ -125,7 +124,6 @@ export function buildToolsSystemPrompt(
     ? { tools: input }
     : (input as ToolsListResult)
   const tools = result.tools ?? []
-  const ptcTools = result.ptcTools ?? []
   const lines: string[] = []
 
   lines.push('# DSH Web Agent')
@@ -135,12 +133,28 @@ export function buildToolsSystemPrompt(
   lines.push('{"dsh_action":"call","name":"tool_name","purpose":"简短原因","arguments":{}}')
   lines.push('- 一轮可包含多个调用块；不要臆造未列出的工具。')
   lines.push('- 文件操作用 read / write / edit / glob / grep；命令用 terminal_*；多步子任务用 dsh_delegate。')
+  lines.push('- 长耗时任务（编译/仿真/综合等）：调用 dsh_delegate 时传 async: true 可立即拿到 jobId，再用 dsh_delegate_status 轮询（可选 wait_ms，最长 60000），必要时 dsh_delegate_cancel 取消。')
+  lines.push('- 每次调用 dsh_delegate 时，用 context 传 2–5 行「增量简报」：把两次委派之间网页端产生的新拍板决策、用户截图观察、或改动的文件浓缩进去，避免信息断层与上下文冗余堆积。')
+  lines.push('- 可用 dsh_attach_file（path，可选 caption）把本地图片/波形图/截图直接附到当前网页对话中查看。')
   lines.push('')
 
   const runtimeLines = runtimeContextLines(result.runtimeContext)
   if (runtimeLines.length > 0) {
     lines.push('## 2) DSH 运行时上下文')
     lines.push(...runtimeLines)
+    lines.push('')
+  }
+
+  const instructions = result.projectInstructions
+  if (instructions && instructions.content) {
+    lines.push('## 项目指令（AGENTS.md / CLAUDE.md）')
+    if (instructions.sources.length > 0) lines.push('- 来源：' + instructions.sources.join('、'))
+    lines.push('')
+    lines.push(instructions.content)
+    if (instructions.truncated) {
+      lines.push('')
+      lines.push('（项目指令较长，已截断；完整内容请通过 dsh_delegate 让 DSH 读取上述来源文件。）')
+    }
     lines.push('')
   }
 
@@ -151,42 +165,11 @@ export function buildToolsSystemPrompt(
     lines.push('（无）')
   }
 
-  if (ptcTools.length > 0) {
-    lines.push('')
-    lines.push('### PTC 模式：用 run_code 批量调用')
-    lines.push(
-      '本会话处于 PTC 模式：顶层只能直接调用 `run_code`（其余原生工具已折叠进脚本内）。'
-        + '在同一个 run_code 脚本里批量读写/搜索可显著减少往返。',
-    )
-    lines.push(
-      '脚本内调用方式：`await tools.<tool>({ 参数 })`，参数名以对应工具 schema 为准；'
-        + '返回值为该工具的结构化结果；失败抛出 `ToolCallError`（含 toolName/message，可 try/catch）；'
-        + '用 `console.log(...)` / `return` 输出；相互独立的只读调用可用 `Promise.all` 并行。',
-    )
-    lines.push('调用示例：')
-    lines.push('```json')
-    lines.push(
-      JSON.stringify(
-        {
-          dsh_action: 'call',
-          name: 'run_code',
-          arguments: {
-            description: '读取 README 并搜索 TODO',
-            code:
-              'const r = await tools.read({ file_path: "D:/proj/README.md" })\n'
-              + 'const hits = await tools.grep({ pattern: "TODO", path: "D:/proj" })\n'
-              + 'console.log(r)\n'
-              + 'return hits',
-          },
-        },
-        null,
-        2,
-      ),
-    )
-    lines.push('```')
-    lines.push('脚本内可用的工具（ptcTools）：')
-    for (const tool of ptcTools) lines.push(formatCompactToolSignature(tool))
-  }
+  lines.push('')
+  lines.push(
+    '说明：文件读写/搜索、终端、LSP、MCP 等本地任务统一通过 `dsh_delegate` 委派给 DSH 执行'
+      + '（长耗时任务传 async: true，并用 `dsh_delegate_status` 轮询）。',
+  )
 
   const skills = skillLines(result.skills)
   if (skills.length > 0) {
@@ -195,8 +178,8 @@ export function buildToolsSystemPrompt(
     lines.push(...skills)
     lines.push('')
     lines.push(
-      '需要某个 skill 的完整说明时，调用 `dsh_get_skill`（参数 {name}）读取其 SKILL.md、path 与 references/示例清单'
-        + '（再用 run_code 读取具体文件）；也可用 `dsh_delegate` 委派 DSH 主模型按该 skill 执行。',
+      '需要某个 skill 的完整说明时，调用 `dsh_get_skill`（参数 {name}）读取其 SKILL.md、path 与 references/示例清单；'
+        + '也可用 `dsh_delegate` 委派 DSH 主模型按该 skill 读取具体文件并执行。',
     )
   }
 

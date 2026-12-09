@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, extname, isAbsolute, join } from 'node:path'
 import type {
   ExposedToolSchema,
+  ProjectInstructions,
+  ToolAttachment,
   RuntimeContextInfo,
   SkillCatalogEntry,
   ToolAbortParams,
@@ -181,8 +183,36 @@ export interface ToolBridgeOptions {
 }
 
 export const DSH_DELEGATE_TOOL_NAME = 'dsh_delegate'
+export const DSH_DELEGATE_STATUS_TOOL_NAME = 'dsh_delegate_status'
+export const DSH_DELEGATE_CANCEL_TOOL_NAME = 'dsh_delegate_cancel'
 export const DSH_GET_SKILL_TOOL_NAME = 'dsh_get_skill'
+export const DSH_ATTACH_FILE_TOOL_NAME = 'dsh_attach_file'
 export const RUN_CODE_TOOL_NAME = 'run_code'
+
+const MAX_ATTACH_BYTES = 10 * 1024 * 1024
+
+const ATTACH_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.csv': 'text/csv',
+  '.log': 'text/plain',
+  '.sv': 'text/plain',
+  '.v': 'text/plain',
+  '.ts': 'text/plain',
+  '.js': 'text/plain',
+  '.yaml': 'text/plain',
+  '.yml': 'text/plain',
+  '.py': 'text/plain',
+  '.sh': 'text/plain',
+}
 
 const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
   name: DSH_DELEGATE_TOOL_NAME,
@@ -199,15 +229,46 @@ const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
         type: 'string',
         description: 'Optional extra context, file paths, or constraints.',
       },
+      async: {
+        type: 'boolean',
+        description:
+          'Set true to run the delegation in the background and return a jobId immediately (for long compile/simulation/synthesis tasks). Poll with dsh_delegate_status.',
+      },
     },
     required: ['task'],
+  },
+}
+
+const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
+  name: 'dsh_delegate_status',
+  description:
+    'Check an async dsh_delegate job. Optionally wait up to wait_ms (max 60000) for it to finish; returns status, elapsed time, and the full result once completed.',
+  parameters: {
+    type: 'object',
+    properties: {
+      job_id: { type: 'string', description: 'The jobId returned by dsh_delegate({ async: true }).' },
+      wait_ms: { type: 'number', description: 'Optional max wait in milliseconds (capped at 60000).' },
+    },
+    required: ['job_id'],
+  },
+}
+
+const DSH_DELEGATE_CANCEL_SCHEMA: ExposedToolSchema = {
+  name: 'dsh_delegate_cancel',
+  description: 'Cancel a running async dsh_delegate job by its jobId.',
+  parameters: {
+    type: 'object',
+    properties: {
+      job_id: { type: 'string', description: 'The jobId to cancel.' },
+    },
+    required: ['job_id'],
   },
 }
 
 const DSH_GET_SKILL_SCHEMA: ExposedToolSchema = {
   name: DSH_GET_SKILL_TOOL_NAME,
   description:
-    'Load a DSH skill by name: returns its SKILL.md body, absolute path, resource base, and (for directory skills) a shallow list of references/examples so you can read them with run_code.',
+    'Load a DSH skill by name: returns its SKILL.md body, absolute path, resource base, and (for directory skills) a shallow list of references/examples. Use dsh_delegate to have DSH read/act on them.',
   parameters: {
     type: 'object',
     properties: {
@@ -217,6 +278,20 @@ const DSH_GET_SKILL_SCHEMA: ExposedToolSchema = {
       },
     },
     required: ['name'],
+  },
+}
+
+const DSH_ATTACH_FILE_SCHEMA: ExposedToolSchema = {
+  name: DSH_ATTACH_FILE_TOOL_NAME,
+  description:
+    'Read a local file (image or document, <=10MB) and attach it to the current web AI conversation so the model can see it. Returns only metadata; the bytes travel out-of-band.',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Absolute or workspace-relative path to the file.' },
+      caption: { type: 'string', description: 'Optional short caption shown with the file.' },
+    },
+    required: ['path'],
   },
 }
 
@@ -262,14 +337,22 @@ export const DEFAULT_WORKSPACE_ALLOW_TOOLS: readonly string[] = [
   'terminal_*',
   'user_terminal_*',
   'job_*',
-  // skill / delegation / other plugins
+  // skill / delegation / attachment / other plugins
   'dsh_delegate',
+  'dsh_delegate_status',
+  'dsh_delegate_cancel',
   'dsh_get_skill',
-  'run_code',
+  'dsh_attach_file',
+  // NOTE: `run_code` is intentionally NOT allowlisted. Executing run_code
+  // directly through the bridge on an idle agent writes `tool/ptc-dispatch-start`
+  // outside an open turn and corrupts the DSH session log. run_code stays a
+  // DSH-internal transport; web AI reaches internal tools via `dsh_delegate`.
   'skill*',
   'load_skill*',
+  // LSP registers the single tool `lsp`; MCP tools are `mcp__<server>__<raw>`.
   'lsp*',
   'mcp_*',
+  'mcp__*',
 ]
 
 /** Whether a tool name matches an allow/deny pattern (trailing `*` = prefix match). */
@@ -475,6 +558,7 @@ interface ContextSnapshot {
   readonly runtimeContext: RuntimeContextInfo
   readonly skills: readonly SkillCatalogEntry[]
   readonly presentationMode: 'native' | 'ptc' | 'both'
+  readonly projectInstructions?: ProjectInstructions
   readonly fingerprint: string
 }
 
@@ -501,6 +585,87 @@ async function listSkillDirectory(root: string): Promise<string> {
   return lines.join('\n')
 }
 
+interface DelegateJob {
+  readonly id: string
+  readonly startedAt: number
+  readonly controller: AbortController
+  status: 'running' | 'completed' | 'cancelled' | 'failed'
+  text?: string
+  isError?: boolean
+  finishedAt?: number
+  readonly done: Promise<void>
+  readonly finish: () => void
+}
+
+const PROJECT_INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md'] as const
+const PROJECT_INSTRUCTIONS_MAX_CHARS = 3000
+
+async function isFile(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isFile()
+  } catch {
+    return false
+  }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Collect AGENTS.md / CLAUDE.md from the session cwd upward to the project root
+ * (nearest ancestor containing .git), ancestors first, capped in length.
+ */
+async function collectProjectInstructions(
+  cwd: string | undefined,
+): Promise<ProjectInstructions | undefined> {
+  if (!cwd) return undefined
+  const dirs: string[] = []
+  let current = cwd
+  for (let depth = 0; depth < 64; depth += 1) {
+    dirs.push(current)
+    const parent = join(current, '..')
+    if (parent === current) break
+    if (await isDirectory(join(current, '.git'))) break
+    current = parent
+  }
+  const ordered = dirs.slice().reverse()
+  const sources: string[] = []
+  const chunks: string[] = []
+  for (const dir of ordered) {
+    for (const fileName of PROJECT_INSTRUCTION_FILES) {
+      const path = join(dir, fileName)
+      if (!(await isFile(path))) continue
+      let text = ''
+      try {
+        text = await readFile(path, 'utf8')
+      } catch {
+        continue
+      }
+      const trimmed = text.trim()
+      if (!trimmed) continue
+      sources.push(path)
+      chunks.push('<!-- ' + path + ' -->\n' + trimmed)
+    }
+  }
+  if (chunks.length === 0) return undefined
+  const joined = chunks.join('\n\n')
+  if (joined.length <= PROJECT_INSTRUCTIONS_MAX_CHARS) {
+    return { sources, content: joined }
+  }
+  return {
+    sources,
+    content:
+      joined.slice(0, PROJECT_INSTRUCTIONS_MAX_CHARS)
+      + '\n\n[已截断，完整内容请通过 dsh_delegate 让 DSH 读取上述来源文件]',
+    truncated: true,
+  }
+}
+
 export function attachToolBridge(
   gateway: LocalWsGateway,
   tools: DshToolsService,
@@ -515,6 +680,8 @@ export function attachToolBridge(
   const createdFiles = new Set<string>()
   // Last runtime+skills snapshot already synced to each client (for contextUpdate diffs).
   const snapshots = new Map<string, ContextSnapshot>()
+  // Async dsh_delegate jobs keyed by jobId.
+  const delegateJobs = new Map<string, DelegateJob>()
 
   const isDenied = (name: string): boolean =>
     denyPatterns.some((pattern) => matchesPattern(name, pattern))
@@ -530,6 +697,70 @@ export function attachToolBridge(
   // skill service is present, while an explicit deny still wins.
   const isGetSkillEnabled = (): boolean =>
     Boolean(options.skills) && !isDenied(DSH_GET_SKILL_TOOL_NAME)
+  // dsh_attach_file is a self-contained bridge tool; only an explicit deny hides it.
+  const isAttachEnabled = (): boolean => !isDenied(DSH_ATTACH_FILE_TOOL_NAME)
+
+  const createDelegateJob = (): DelegateJob => {
+    let finish = (): void => {}
+    const done = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const job: DelegateJob = {
+      id: 'job-' + randomUUID(),
+      startedAt: Date.now(),
+      controller: new AbortController(),
+      status: 'running',
+      done,
+      finish,
+    }
+    delegateJobs.set(job.id, job)
+    return job
+  }
+
+  const finishDelegateJob = (job: DelegateJob): void => {
+    job.finishedAt = Date.now()
+    job.finish()
+  }
+
+  const runDelegateJob = async (
+    job: DelegateJob,
+    agent: DshAgent,
+    args: Record<string, unknown> | undefined,
+  ): Promise<void> => {
+    try {
+      const delegated = await executeMainAgentDelegation(agent, options.subagents, args, job.controller.signal)
+      job.text = delegated.text
+      job.isError = delegated.isError
+      job.status = job.controller.signal.aborted ? 'cancelled' : 'completed'
+    } catch (err) {
+      job.text = err instanceof Error ? err.message : String(err)
+      job.isError = true
+      job.status = job.controller.signal.aborted ? 'cancelled' : 'failed'
+    } finally {
+      finishDelegateJob(job)
+    }
+  }
+
+  const waitForJob = async (job: DelegateJob, waitMs: number): Promise<void> => {
+    if (job.status !== 'running' || waitMs <= 0) return
+    await Promise.race([
+      job.done,
+      new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
+    ])
+  }
+
+  const delegateStatusResult = (job: DelegateJob): { text: string; isError: boolean } => {
+    const elapsed = (job.finishedAt ?? Date.now()) - job.startedAt
+    if (job.status === 'completed') return { text: job.text ?? '', isError: Boolean(job.isError) }
+    if (job.status === 'failed') return { text: job.text ?? 'delegation failed', isError: true }
+    if (job.status === 'cancelled') {
+      return { text: JSON.stringify({ jobId: job.id, status: 'cancelled', elapsedMs: elapsed }), isError: false }
+    }
+    return {
+      text: JSON.stringify({ jobId: job.id, status: 'running', elapsedMs: elapsed, startedAt: job.startedAt }),
+      isError: false,
+    }
+  }
 
   const detectPresentationMode = async (
     agent: DshAgent | undefined,
@@ -587,6 +818,12 @@ export function attachToolBridge(
     } catch {
       skills = []
     }
+    let projectInstructions: ProjectInstructions | undefined
+    try {
+      projectInstructions = await collectProjectInstructions(cwd)
+    } catch {
+      projectInstructions = undefined
+    }
     const runtimeContext: RuntimeContextInfo = {
       ...(cwd === undefined ? {} : { cwd }),
       ...(sandboxMode === undefined ? {} : { sandboxMode }),
@@ -596,8 +833,18 @@ export function attachToolBridge(
     const fingerprint = JSON.stringify({
       runtimeContext,
       skills: skills.map((skill) => [skill.name, skill.description]),
+      projectInstructions:
+        projectInstructions === undefined
+          ? null
+          : { sources: projectInstructions.sources, content: projectInstructions.content },
     })
-    return { runtimeContext, skills, presentationMode, fingerprint }
+    return {
+      runtimeContext,
+      skills,
+      presentationMode,
+      ...(projectInstructions === undefined ? {} : { projectInstructions }),
+      fingerprint,
+    }
   }
 
   const describeContextDiff = (
@@ -617,6 +864,11 @@ export function attachToolBridge(
     const removed = [...prevNames].filter((name) => !nextNames.has(name))
     if (added.length > 0) lines.push('skills added: ' + added.join(', '))
     if (removed.length > 0) lines.push('skills removed: ' + removed.join(', '))
+    const prevPi = prev.projectInstructions === undefined ? '' : JSON.stringify(prev.projectInstructions)
+    const nextPi = next.projectInstructions === undefined ? '' : JSON.stringify(next.projectInstructions)
+    if (prevPi !== nextPi) {
+      lines.push('projectInstructions 已更新：' + (next.projectInstructions ? next.projectInstructions.sources.join(', ') : '(无)'))
+    }
     if (lines.length === 0) return undefined
     return 'DSH 上下文已更新：' + lines.join('；')
   }
@@ -686,7 +938,7 @@ export function attachToolBridge(
         const listing = await listSkillDirectory(definition.resourceBase.path)
         if (listing) {
           parts.push('')
-          parts.push('## References / 示例文件（可用 run_code 读取）')
+          parts.push('## References / 示例文件（可通过 dsh_delegate 让 DSH 读取）')
           parts.push(listing)
         }
       } catch {
@@ -694,6 +946,53 @@ export function attachToolBridge(
       }
     }
     return { text: parts.join('\n'), isError: false }
+  }
+
+  const executeAttachFile = async (
+    agent: DshAgent,
+    args: Record<string, unknown> | undefined,
+    signal: AbortSignal,
+  ): Promise<{ text: string; isError: boolean; attachments?: ToolAttachment[] }> => {
+    const rawPath = typeof args?.path === 'string' ? args.path.trim() : ''
+    if (!rawPath) {
+      return { text: 'dsh_attach_file requires a non-empty "path" argument.', isError: true }
+    }
+    const cwd = agent.session?.header?.cwd
+    const fullPath = isAbsolute(rawPath) ? rawPath : cwd ? join(cwd, rawPath) : rawPath
+    let stats
+    try {
+      stats = await stat(fullPath)
+    } catch {
+      return { text: '文件不存在或无法读取: ' + fullPath, isError: true }
+    }
+    if (!stats.isFile()) {
+      return { text: '不是普通文件: ' + fullPath, isError: true }
+    }
+    if (stats.size > MAX_ATTACH_BYTES) {
+      return {
+        text: '文件过大（' + stats.size + ' bytes），上限为 10MB',
+        isError: true,
+      }
+    }
+    let buffer
+    try {
+      buffer = await readFile(fullPath)
+    } catch (err) {
+      return { text: '读取文件失败: ' + (err instanceof Error ? err.message : String(err)), isError: true }
+    }
+    if (signal.aborted) {
+      return { text: '已取消', isError: true }
+    }
+    const name = basename(fullPath)
+    const mimeType = ATTACH_MIME_BY_EXT[extname(fullPath).toLowerCase()] ?? 'application/octet-stream'
+    const caption = typeof args?.caption === 'string' ? args.caption.trim() : ''
+    const lines = ['已附加文件：' + name, 'mimeType: ' + mimeType, 'size: ' + stats.size + ' bytes']
+    if (caption) lines.push('caption: ' + caption)
+    return {
+      text: lines.join('\n'),
+      isError: false,
+      attachments: [{ name, mimeType, base64: buffer.toString('base64'), size: stats.size }],
+    }
   }
 
   const finalizeResult = async (
@@ -739,31 +1038,37 @@ export function attachToolBridge(
       const snapshot = await collectSnapshot(agent)
       snapshots.set(clientId, snapshot)
 
+      // `run_code` is never exposed for direct top-level invocation: doing so on
+      // an idle agent writes tool/ptc-dispatch-* outside an open turn and corrupts
+      // the DSH session. Internal tools are reached via dsh_delegate instead.
       const nativeExposed = listRegisteredTools(tools, agent)
-        .filter((tool) => isAllowed(tool.name))
+        .filter((tool) => tool.name !== RUN_CODE_TOOL_NAME && isAllowed(tool.name))
         .map(toExposed)
 
       const toolsOut: ExposedToolSchema[] = []
-      let ptcTools: ExposedToolSchema[] | undefined
-      if (snapshot.presentationMode === 'ptc') {
-        // Only directly-callable transports at the top level; native tools move
-        // into ptcTools for use inside a run_code program.
-        const runCode = nativeExposed.find((tool) => tool.name === RUN_CODE_TOOL_NAME)
-        if (runCode) toolsOut.push(runCode)
-        ptcTools = nativeExposed.filter((tool) => tool.name !== RUN_CODE_TOOL_NAME)
+      const pushBuiltins = (): void => {
         if (isGetSkillEnabled()) toolsOut.push(DSH_GET_SKILL_SCHEMA)
-        if (isDelegateEnabled()) toolsOut.push(DSH_DELEGATE_SCHEMA)
-      } else {
-        toolsOut.push(...nativeExposed)
-        if (isGetSkillEnabled()) toolsOut.push(DSH_GET_SKILL_SCHEMA)
-        if (isDelegateEnabled()) toolsOut.push(DSH_DELEGATE_SCHEMA)
+        if (isAttachEnabled()) toolsOut.push(DSH_ATTACH_FILE_SCHEMA)
+        if (isDelegateEnabled()) {
+          toolsOut.push(DSH_DELEGATE_SCHEMA, DSH_DELEGATE_STATUS_SCHEMA, DSH_DELEGATE_CANCEL_SCHEMA)
+        }
       }
+      // PTC mode: expose ONLY the safe self-authored bridge tools that the webpage
+      // can actually call directly (dsh_delegate / dsh_delegate_status /
+      // dsh_delegate_cancel / dsh_get_skill / dsh_attach_file). Native DSH tools
+      // and run_code stay internal and are reached via dsh_delegate. No ptcTools
+      // reference list is emitted (the protocol field stays optional/compatible).
+      // Native mode: also expose the native tool schemas directly.
+      if (snapshot.presentationMode !== 'ptc') {
+        toolsOut.push(...nativeExposed)
+      }
+      pushBuiltins()
 
       return {
         tools: dedupeByName(toolsOut),
         runtimeContext: snapshot.runtimeContext,
         ...(snapshot.skills.length === 0 ? {} : { skills: snapshot.skills }),
-        ...(ptcTools && ptcTools.length > 0 ? { ptcTools } : {}),
+        ...(snapshot.projectInstructions === undefined ? {} : { projectInstructions: snapshot.projectInstructions }),
       }
     },
   )
@@ -772,8 +1077,22 @@ export function attachToolBridge(
     'tools.call',
     async (params, clientId) => {
       const isDelegateCall = params.name === DSH_DELEGATE_TOOL_NAME && isDelegateEnabled()
+      const isDelegateStatusCall = params.name === DSH_DELEGATE_STATUS_TOOL_NAME && isDelegateEnabled()
+      const isDelegateCancelCall = params.name === DSH_DELEGATE_CANCEL_TOOL_NAME && isDelegateEnabled()
       const isGetSkillCall = params.name === DSH_GET_SKILL_TOOL_NAME && isGetSkillEnabled()
-      if (!isDelegateCall && !isGetSkillCall && !isAllowed(params.name)) {
+      const isAttachCall = params.name === DSH_ATTACH_FILE_TOOL_NAME && isAttachEnabled()
+      // Hard reject top-level run_code regardless of any allowlist: executing it
+      // through the bridge on an idle agent corrupts the DSH session log.
+      if (params.name === RUN_CODE_TOOL_NAME) {
+        return {
+          callId: params.callId,
+          content:
+            'Tool "run_code" cannot be called directly from a web AI session. '
+            + 'run_code runs inside DSH; delegate tasks to dsh_delegate (async: true for long jobs + dsh_delegate_status).',
+          isError: true,
+        }
+      }
+      if (!isDelegateCall && !isDelegateStatusCall && !isDelegateCancelCall && !isGetSkillCall && !isAttachCall && !isAllowed(params.name)) {
         return {
           callId: params.callId,
           content: 'Tool "' + params.name + '" is not permitted for web AI sessions.',
@@ -794,13 +1113,69 @@ export function attachToolBridge(
       activeCalls.set(params.callId, { controller, clientId })
 
       try {
+        if (isAttachCall) {
+          const attached = await executeAttachFile(agent, params.args, controller.signal)
+          if (attached.attachments) {
+            return {
+              callId: params.callId,
+              content: attached.text,
+              isError: attached.isError,
+              attachments: attached.attachments,
+            }
+          }
+          return await finalizeResult(params.callId, attached.text, attached.isError)
+        }
+
         if (isGetSkillCall) {
           const fetched = await executeGetSkill(agent, params.args, controller.signal)
           const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
           return await finalizeResult(params.callId, fetched.text, fetched.isError, update)
         }
 
+        if (isDelegateStatusCall) {
+          const jobId = typeof params.args?.job_id === 'string' ? params.args.job_id : ''
+          const job = delegateJobs.get(jobId)
+          if (!job) {
+            return { callId: params.callId, content: '未知 job_id: ' + jobId, isError: true }
+          }
+          const waitMs = typeof params.args?.wait_ms === 'number'
+            ? Math.max(0, Math.min(params.args.wait_ms, 60000))
+            : 0
+          await waitForJob(job, waitMs)
+          const status = delegateStatusResult(job)
+          const update = await computeContextUpdate(clientId, agent).catch(() => undefined)
+          return await finalizeResult(params.callId, status.text, status.isError, update)
+        }
+
+        if (isDelegateCancelCall) {
+          const jobId = typeof params.args?.job_id === 'string' ? params.args.job_id : ''
+          const job = delegateJobs.get(jobId)
+          if (!job) {
+            return { callId: params.callId, content: '未知 job_id: ' + jobId, isError: true }
+          }
+          if (job.status === 'running') {
+            job.controller.abort(new Error('Cancelled by web AI'))
+            job.status = 'cancelled'
+            finishDelegateJob(job)
+          }
+          const elapsed = (job.finishedAt ?? Date.now()) - job.startedAt
+          return await finalizeResult(
+            params.callId,
+            JSON.stringify({ jobId: job.id, status: job.status, elapsedMs: elapsed }),
+            false,
+          )
+        }
+
         if (isDelegateCall) {
+          if (params.args?.async === true) {
+            const job = createDelegateJob()
+            void runDelegateJob(job, agent, params.args)
+            return await finalizeResult(
+              params.callId,
+              JSON.stringify({ jobId: job.id, status: 'running', startedAt: job.startedAt }),
+              false,
+            )
+          }
           const delegated = await executeMainAgentDelegation(
             agent,
             options.subagents,
@@ -883,6 +1258,15 @@ export function attachToolBridge(
     }
     activeCalls.clear()
     snapshots.clear()
+    for (const job of delegateJobs.values()) {
+      if (job.status === 'running') {
+        job.controller.abort(new Error('Tool bridge disposed'))
+        job.status = 'cancelled'
+        job.finishedAt = Date.now()
+        job.finish()
+      }
+    }
+    delegateJobs.clear()
     // Remove spill files produced during this session.
     for (const file of createdFiles) {
       void unlink(file).catch(() => undefined)

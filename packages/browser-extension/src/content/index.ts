@@ -1,5 +1,6 @@
 import type {
   TabStatus,
+  ToolAttachment,
   ToolCallResult,
   ToolsListResult,
   WebAbortTurnParams,
@@ -8,12 +9,26 @@ import type {
 } from '@dsh-web-agent/protocol'
 import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/index.js'
 import { createFloatingBar } from './floating-bar.js'
+import { createMessageCompactor, type MessageCompactorHandle } from './message-compact.js'
 import { buildHandoffPrompt, buildToolsSystemPrompt } from './prompt-builder.js'
 import {
   formatToolResultsForWeb,
   parseToolCallsFromText,
   type ParsedWebToolCall,
 } from './tool-parser.js'
+import {
+  PERMISSION_LABELS,
+  filterToolsByGroups,
+  groupBlockReason,
+  shouldAutoApprove,
+} from './tool-policy.js'
+
+function base64ToFile(attachment: ToolAttachment): File {
+  const binary = atob(attachment.base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return new File([bytes], attachment.name, { type: attachment.mimeType })
+}
 
 const STABLE_WINDOW_MS = 800
 const POLL_INTERVAL_MS = 250
@@ -75,7 +90,6 @@ function bootstrapContentScript(): void {
 
   let activeRunId: string | null = null
   let activeAborted = false
-  let autoApprove = false
   let activeCallId: string | null = null
   let abortRequested = false
   let runningDirectionA = false
@@ -84,6 +98,7 @@ function bootstrapContentScript(): void {
   let lastObservedAt = 0
   const processedKeys = new Set<string>()
   let preexistingMessageId = ''
+  let compactor: MessageCompactorHandle | null = null
 
   const reportState = (status: TabStatus, reason?: string): void => {
     void chrome.runtime.sendMessage({
@@ -119,11 +134,18 @@ function bootstrapContentScript(): void {
 
     try {
       const results: ToolCallResult[] = []
+      const groups = ui.getEnabledGroups()
       let aborted = false
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i]
         const callId = `web-${Date.now()}-${i}`
         const startedAt = Date.now()
+        const blockReason = groupBlockReason(call.name, call.arguments, groups)
+        if (blockReason) {
+          ui.appendLog(`⛔ ${call.name}：${blockReason}`, 'warn')
+          results.push({ callId, content: blockReason, isError: true })
+          continue
+        }
         activeCallId = callId
         // Start log + top status: "name：summary" (busy). No aggregate "N tools" line.
         ui.setStatus(`${call.name}：${summarizeCall(call)}`, 'busy')
@@ -155,6 +177,26 @@ function bootstrapContentScript(): void {
             content: res.error ?? 'Bridge call failed',
             isError: true,
           })
+        }
+
+        const attachments = res.ok && res.result ? res.result.attachments : undefined
+        if (attachments && attachments.length > 0) {
+          if (adapter.attachFiles) {
+            try {
+              const files = attachments.map(base64ToFile)
+              const attached = await adapter.attachFiles(files)
+              if (attached) {
+                ui.appendLog('📎 已附加 ' + attachments.map((a) => a.name).join('、'), 'idle')
+              } else {
+                ui.appendLog('📎 附件附加失败（未找到上传入口）', 'warn')
+              }
+              await sleep(600)
+            } catch (err) {
+              ui.appendLog('📎 附件附加失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
+            }
+          } else {
+            ui.appendLog('📎 当前站点不支持附件上传', 'warn')
+          }
         }
 
         if (abortRequested) {
@@ -194,8 +236,14 @@ function bootstrapContentScript(): void {
   }
 
   const ui = createFloatingBar(adapter.displayName, {
-    onToggleAutoApprove(enabled) {
-      autoApprove = enabled
+    onCyclePermissionMode(mode) {
+      ui.setStatus('权限模式：' + PERMISSION_LABELS[mode], 'idle')
+    },
+    onGroupsChanged() {
+      // Group switches take effect on the next injection / tool call.
+    },
+    onFoldProcessChange(enabled) {
+      compactor?.setEnabled(enabled)
     },
     onInjectTools() {
       ui.setStatus('正在拉取工具...', 'busy')
@@ -211,8 +259,13 @@ function bootstrapContentScript(): void {
             return
           }
           ui.setConnected(true)
-          await adapter.fillPrompt(buildToolsSystemPrompt(res.result))
-          ui.setStatus(`已注入 ${res.result.tools.length} 个工具`, 'idle')
+          const groups = ui.getEnabledGroups()
+          const filtered: ToolsListResult = {
+            ...res.result,
+            tools: filterToolsByGroups(res.result.tools ?? [], groups),
+          }
+          await adapter.fillPrompt(buildToolsSystemPrompt(filtered))
+          ui.setStatus(`已注入 ${filtered.tools.length} 个工具`, 'idle')
         })
     },
     onHandoff() {
@@ -260,6 +313,13 @@ function bootstrapContentScript(): void {
   // via the tab-register response or a bg:connection_state push.
   ui.setConnected(false)
 
+  // Pure-CSS, zero-flicker compaction of bridge-protocol messages (tool calls /
+  // results / injected prompt). Only sets data-dsh-compact on the bubble itself.
+  compactor = createMessageCompactor({
+    adapter,
+    enabled: ui.getFoldProcess(),
+  })
+
   // Treat the message already on screen as pre-existing so a page refresh does
   // not replay historical ```json tool blocks or fire stale tool calls.
   const initialSnapshot = adapter.readLatestResponse()
@@ -292,7 +352,9 @@ function bootstrapContentScript(): void {
     if (calls.length === 0) return
     processedKeys.add(key)
 
-    if (autoApprove) {
+    const mode = ui.getPermissionMode()
+    const allAuto = calls.every((c) => shouldAutoApprove(mode, c.name, c.arguments))
+    if (allAuto) {
       void executeDirectionACalls(calls)
     } else {
       pendingCalls = calls

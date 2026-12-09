@@ -175,6 +175,9 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
   const denyTools = Array.from(
     new Set([
       ...(config.denyTools ?? []),
+      // Never allow top-level run_code from web AI sessions: it corrupts the DSH
+      // session log when dispatched on an idle agent. Internal tools go via dsh_delegate.
+      'run_code',
       'web_ai_launch',
       'web_ai_status',
       'web_ai_subagent',

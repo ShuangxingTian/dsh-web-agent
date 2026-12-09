@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   '#prompt-textarea',
@@ -56,6 +56,10 @@ export const chatgptAdapter: SiteAdapter = {
     await setPromptText(match.element, text)
   },
 
+  async attachFiles(files: File[]): Promise<boolean> {
+    return attachFilesToSite(files, PROMPT_SELECTORS)
+  },
+
   async submit(): Promise<void> {
     const match = queryFirst<HTMLButtonElement>(SUBMIT_SELECTORS)
     if (!match) throw new Error('SELECTOR_BROKEN: ChatGPT send button not found')
@@ -70,6 +74,17 @@ export const chatgptAdapter: SiteAdapter = {
     const match = queryFirst<HTMLElement>(NEW_CHAT_SELECTORS)
     if (!match) throw new Error('SELECTOR_BROKEN: ChatGPT new chat button not found')
     match.element.click()
+  },
+
+  getMessageElements(): { element: HTMLElement; role: 'user' | 'assistant' }[] {
+    const out: { element: HTMLElement; role: 'user' | 'assistant' }[] = []
+    for (const el of document.querySelectorAll<HTMLElement>('[data-message-author-role="assistant"]')) {
+      out.push({ element: el, role: 'assistant' })
+    }
+    for (const el of document.querySelectorAll<HTMLElement>('[data-message-author-role="user"]')) {
+      out.push({ element: el, role: 'user' })
+    }
+    return out
   },
 
   readLatestResponse(): LatestResponseSnapshot | null {

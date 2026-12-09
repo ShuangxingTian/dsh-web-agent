@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import WebSocket from 'ws'
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 import { apply } from '../dist/index.js'
 import { DEFAULT_WORKSPACE_ALLOW_TOOLS } from '../dist/tool-bridge.js'
 
@@ -249,7 +252,7 @@ test('default read-only allowlist exposes only read tools and blocks write/termi
 
     const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
     const names = listed.tools.map((t) => t.name).sort()
-    assert.deepEqual(names, ['grep', 'read'], 'only read-only tools should be exposed by default')
+    assert.deepEqual(names, ['dsh_attach_file', 'grep', 'read'], 'only read-only/bridge tools should be exposed by default')
 
     const readRes = await ext.sendReq('tools.call', {
       callId: 'call-read',
@@ -374,7 +377,7 @@ test('wildcard allowTools admits write/edit/skill* while denyTools blocks web_ai
     await ext.sendReq('tab.register', { tab: tabInfo(42) })
     const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
     const names = listed.tools.map((t) => t.name).sort()
-    assert.deepEqual(names, ['edit', 'skill_run', 'write'])
+    assert.deepEqual(names, ['dsh_attach_file', 'edit', 'skill_run', 'write'])
 
     const skill = await ext.sendReq('tools.call', {
       callId: 'c-skill',
@@ -475,8 +478,8 @@ test('mintHandshakeToken issues a fresh token for a second pairing on the same g
 // ---------------------------------------------------------------------------
 // 8. Workspace allowlist carries the PTC + skill bridge tools
 // ---------------------------------------------------------------------------
-test('workspace allowlist includes run_code and dsh_get_skill', () => {
-  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('run_code'), 'run_code must be in the workspace allowlist')
+test('workspace allowlist excludes run_code but includes dsh_get_skill', () => {
+  assert.ok(!DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('run_code'), 'run_code must NOT be in the workspace allowlist')
   assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('dsh_get_skill'), 'dsh_get_skill must be in the workspace allowlist')
 })
 
@@ -536,9 +539,9 @@ test('dsh_get_skill returns skill body, path and unknown-name error', async () =
 })
 
 // ---------------------------------------------------------------------------
-// 10. PTC mode splits directly-callable tools from ptcTools
+// 10. PTC mode exposes only the safe bridge tools (no ptcTools list)
 // ---------------------------------------------------------------------------
-test('PTC mode exposes run_code at top level and native tools in ptcTools', async () => {
+test('PTC mode exposes only safe bridge tools at top level (never run_code, no ptcTools)', async () => {
   const tools = makeMockTools([
     { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
     { name: 'write', description: 'Write', parameters: { type: 'object', properties: {} } },
@@ -561,9 +564,20 @@ test('PTC mode exposes run_code at top level and native tools in ptcTools', asyn
     const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
 
     const topNames = listed.tools.map((t) => t.name).sort()
-    assert.deepEqual(topNames, ['dsh_delegate', 'dsh_get_skill', 'run_code'], 'ptc top level should only expose run_code + bridge tools')
-    const ptcNames = (listed.ptcTools ?? []).map((t) => t.name).sort()
-    assert.deepEqual(ptcNames, ['read', 'write'], 'native tools should move into ptcTools')
+    assert.deepEqual(topNames, ['dsh_attach_file', 'dsh_delegate', 'dsh_delegate_cancel', 'dsh_delegate_status', 'dsh_get_skill'], 'PTC top level must expose ONLY the safe bridge tools')
+    assert.ok(!topNames.includes('run_code'), 'run_code must never appear in tools.list.tools')
+    assert.equal(listed.ptcTools, undefined, 'no ptcTools reference list should be returned')
+
+    // Even when configured in allowTools, a direct top-level run_code call is rejected.
+    const direct = await ext.sendReq('tools.call', {
+      callId: 'c-run-code',
+      name: 'run_code',
+      args: { code: 'return 1' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(direct.isError, true, 'direct run_code call must be rejected')
+    assert.match(direct.content, /run_code/, String(direct.content))
 
     assert.equal(listed.runtimeContext.presentationMode, 'ptc')
     assert.equal(listed.runtimeContext.sandboxMode, 'workspace-write')
@@ -602,5 +616,201 @@ test('tools.call emits contextUpdate only when runtime context or skills change'
     ext.close()
   } finally {
     await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 12. Project instructions (AGENTS.md) loading, truncation and diffing
+// ---------------------------------------------------------------------------
+test('projectInstructions loads AGENTS.md from cwd, truncates and reports changes', async () => {
+  const root = await mkdtemp(joinPath(tmpdir(), 'dsh-pi-'))
+  await mkdir(joinPath(root, '.git'))
+  await writeFile(joinPath(root, 'AGENTS.md'), 'PROJECT RULES ' + 'A'.repeat(4000), 'utf8')
+  const agent = { id: 'agent-pi', status: 'idle', session: { header: { cwd: root } } }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools, { agent })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-pi' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    assert.ok(listed.projectInstructions, 'projectInstructions should be present')
+    assert.ok(listed.projectInstructions.sources.some((s) => s.endsWith('AGENTS.md')))
+    assert.equal(listed.projectInstructions.truncated, true)
+    assert.ok(listed.projectInstructions.content.length <= 3200)
+    assert.ok(listed.projectInstructions.content.includes('PROJECT RULES'))
+
+    await writeFile(joinPath(root, 'AGENTS.md'), 'CHANGED RULES', 'utf8')
+    const res = await ext.sendReq('tools.call', { callId: 'c-pi', name: 'read', args: { path: 'x' }, siteId: 'gemini', tabId: 42 })
+    assert.ok(typeof res.contextUpdate === 'string' && res.contextUpdate.includes('projectInstructions'), String(res.contextUpdate))
+    ext.close()
+  } finally {
+    await harness.cleanup()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 13. LSP/MCP patterns stay allowlisted, but PTC exposes only bridge tools
+// ---------------------------------------------------------------------------
+test('workspace allowlist keeps lsp/mcp patterns while PTC exposes only bridge tools', async () => {
+  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('lsp*'))
+  assert.ok(DEFAULT_WORKSPACE_ALLOW_TOOLS.includes('mcp__*'))
+  const tools = makeMockTools([
+    { name: 'run_code', description: 'Run', parameters: { type: 'object', properties: {} } },
+    { name: 'lsp', description: 'Language server', parameters: { type: 'object', properties: {} } },
+    { name: 'mcp__fs__read_file', description: 'MCP fs read', parameters: { type: 'object', properties: {} } },
+    { name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } },
+  ])
+  const systemPrompt = { assemble: async () => ({ tools: [{ name: 'run_code' }] }) }
+  const harness = createHarness(
+    { allowTools: ['run_code', 'lsp*', 'mcp__*', 'dsh_delegate'] },
+    tools,
+    { systemPrompt, skills: { list: async () => [], get: async () => undefined } },
+  )
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-lsp' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    assert.equal(listed.ptcTools, undefined, 'no ptcTools reference list should be returned')
+    assert.ok(!listed.tools.some((t) => t.name === 'lsp'), 'lsp must not be exposed directly in PTC mode')
+    assert.ok(!listed.tools.some((t) => t.name === 'mcp__fs__read_file'), 'mcp tools must not be exposed directly in PTC mode')
+    assert.ok(!listed.tools.some((t) => t.name === 'run_code'), 'run_code must never be exposed at top level')
+    const directRun = await ext.sendReq('tools.call', { callId: 'c-run', name: 'run_code', args: { code: 'x' }, siteId: 'gemini', tabId: 42 })
+    assert.equal(directRun.isError, true, 'direct run_code call must be rejected')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 14. Async dsh_delegate → status (running/wait/complete) → cancel
+// ---------------------------------------------------------------------------
+function makeDelegateAgent(delayMs, text) {
+  return {
+    id: 'agent-del',
+    status: 'idle',
+    session: {
+      seq: 0,
+      header: { cwd: 'D:/proj' },
+      snapshotEvents: () => [
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } },
+      ],
+    },
+    followup: () => {},
+    whenIdle: () => new Promise((resolve) => setTimeout(resolve, delayMs)),
+  }
+}
+
+test('async dsh_delegate returns a jobId, supports status wait, and cancel', async () => {
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+
+  // Running -> wait -> completed
+  const h1 = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent: makeDelegateAgent(150, 'DELEGATE-DONE') })
+  const s1 = await h1.service.gateway.start()
+  const u1 = 'ws://' + s1.host + ':' + s1.port
+  try {
+    const ext = await connectMockExtension(u1, s1.token, { clientId: 'client-del1' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const start = await ext.sendReq('tools.call', { callId: 'd1', name: 'dsh_delegate', args: { task: 'do it', async: true }, siteId: 'gemini', tabId: 42 })
+    const started = JSON.parse(start.content)
+    assert.equal(started.status, 'running')
+    assert.ok(started.jobId)
+
+    const running = await ext.sendReq('tools.call', { callId: 'g1', name: 'dsh_delegate_status', args: { job_id: started.jobId }, siteId: 'gemini', tabId: 42 })
+    assert.equal(JSON.parse(running.content).status, 'running')
+
+    const done = await ext.sendReq('tools.call', { callId: 'g2', name: 'dsh_delegate_status', args: { job_id: started.jobId, wait_ms: 3000 }, siteId: 'gemini', tabId: 42 })
+    assert.ok(done.content.includes('DELEGATE-DONE'), done.content)
+
+    const unknown = await ext.sendReq('tools.call', { callId: 'g3', name: 'dsh_delegate_status', args: { job_id: 'nope' }, siteId: 'gemini', tabId: 42 })
+    assert.equal(unknown.isError, true)
+    assert.ok(unknown.content.includes('未知 job_id'))
+    ext.close()
+  } finally {
+    await h1.cleanup()
+  }
+
+  // Cancel a long-running job
+  const h2 = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent: makeDelegateAgent(5000, 'LATE') })
+  const s2 = await h2.service.gateway.start()
+  const u2 = 'ws://' + s2.host + ':' + s2.port
+  try {
+    const ext = await connectMockExtension(u2, s2.token, { clientId: 'client-del2' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const start = await ext.sendReq('tools.call', { callId: 'd2', name: 'dsh_delegate', args: { task: 'long', async: true }, siteId: 'gemini', tabId: 42 })
+    const started = JSON.parse(start.content)
+    const cancelled = await ext.sendReq('tools.call', { callId: 'c1', name: 'dsh_delegate_cancel', args: { job_id: started.jobId }, siteId: 'gemini', tabId: 42 })
+    assert.equal(JSON.parse(cancelled.content).status, 'cancelled')
+    const after = await ext.sendReq('tools.call', { callId: 'g4', name: 'dsh_delegate_status', args: { job_id: started.jobId }, siteId: 'gemini', tabId: 42 })
+    assert.equal(JSON.parse(after.content).status, 'cancelled')
+    ext.close()
+  } finally {
+    await h2.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 15. dsh_attach_file: image metadata + base64 out of band, missing/oversize
+// ---------------------------------------------------------------------------
+test('dsh_attach_file returns attachment metadata and rejects missing/oversize', async () => {
+  const root = await mkdtemp(joinPath(tmpdir(), 'dsh-at-'))
+  const imagePath = joinPath(root, 'pic.png')
+  await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]))
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['read'] }, tools)
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-at' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const listed = await ext.sendReq('tools.list', { siteId: 'gemini', tabId: 42 })
+    assert.ok(listed.tools.some((t) => t.name === 'dsh_attach_file'))
+
+    const res = await ext.sendReq('tools.call', {
+      callId: 'a1',
+      name: 'dsh_attach_file',
+      args: { path: imagePath, caption: '波形图' },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(res.isError, false)
+    assert.ok(Array.isArray(res.attachments) && res.attachments.length === 1)
+    const att = res.attachments[0]
+    assert.equal(att.name, 'pic.png')
+    assert.equal(att.mimeType, 'image/png')
+    assert.ok(att.base64.length > 0)
+    assert.ok(res.content.includes('pic.png'))
+    assert.ok(!res.content.includes(att.base64), 'base64 must not be embedded in content')
+
+    const missing = await ext.sendReq('tools.call', {
+      callId: 'a2',
+      name: 'dsh_attach_file',
+      args: { path: joinPath(root, 'nope.png') },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(missing.isError, true)
+    assert.ok(missing.content.includes('不存在') || missing.content.includes('无法读取'))
+
+    const bigPath = joinPath(root, 'big.bin')
+    await writeFile(bigPath, Buffer.alloc(10 * 1024 * 1024 + 16))
+    const over = await ext.sendReq('tools.call', {
+      callId: 'a3',
+      name: 'dsh_attach_file',
+      args: { path: bigPath },
+      siteId: 'gemini',
+      tabId: 42,
+    })
+    assert.equal(over.isError, true)
+    assert.ok(over.content.includes('过大'))
+    ext.close()
+  } finally {
+    await harness.cleanup()
+    await rm(root, { recursive: true, force: true })
   }
 })

@@ -97,9 +97,9 @@ test('buildHandoffPrompt produces structured cross-session handoff context', () 
   assert.ok(prompt.trim().length > 0)
 })
 
-test('buildToolsSystemPrompt renders all four sections from a full ToolsListResult', () => {
+test('buildToolsSystemPrompt renders sections from a full ToolsListResult (no PTC / presentationMode noise)', () => {
   const result = {
-    tools: [{ name: 'run_code', description: 'Run a TS program', parameters: { type: 'object', properties: {} } }],
+    tools: [{ name: 'dsh_delegate', description: 'Delegate a task to DSH', parameters: { type: 'object', properties: { task: { type: 'string' } } } }],
     runtimeContext: { cwd: 'D:/proj', sandboxMode: 'workspace-write', approvalPolicy: 'ask', presentationMode: 'ptc' },
     ptcTools: [
       { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
@@ -112,13 +112,19 @@ test('buildToolsSystemPrompt renders all four sections from a full ToolsListResu
   assert.ok(prompt.includes('"dsh_action":"call"'))
   assert.ok(prompt.includes('## 2) DSH 运行时上下文'))
   assert.ok(prompt.includes('工作目录 (cwd)：D:/proj'))
-  assert.ok(prompt.includes('presentationMode)：ptc'))
+  assert.ok(prompt.includes('文件沙箱策略 (sandboxMode)：workspace-write'))
+  assert.ok(prompt.includes('审批策略 (approvalPolicy)：ask'))
+  assert.ok(!prompt.includes('presentationMode'), 'presentationMode must not be rendered')
   assert.ok(prompt.includes('## 3) 可直接调用的工具'))
-  assert.ok(prompt.includes('- run_code('))
-  assert.ok(prompt.includes('PTC 模式'))
-  assert.ok(prompt.includes('await tools.'))
-  assert.ok(prompt.includes('ptcTools'))
-  assert.ok(prompt.includes('- read('))
+  assert.ok(prompt.includes('- dsh_delegate('))
+  assert.ok(!prompt.includes('PTC 模式'), 'no PTC section')
+  assert.ok(!prompt.includes('ptcTools'), 'ptcTools list must not be rendered')
+  assert.ok(!prompt.includes('- run_code('), 'run_code must not be a callable tool')
+  assert.ok(!prompt.includes('- read('), 'ptcTools entries must not leak into the tools list')
+  assert.ok(prompt.includes('本地任务统一通过'), 'delegation note present')
+  assert.ok(prompt.includes('委派给 DSH 执行'), 'delegation note present')
+  assert.ok(prompt.includes('async: true'))
+  assert.ok(prompt.includes('dsh_delegate_status'))
   assert.ok(prompt.includes('## 4) DSH Skills 目录'))
   assert.ok(prompt.includes('rtl-code'))
   assert.ok(prompt.includes('dsh_get_skill'))
@@ -129,25 +135,64 @@ test('buildToolsSystemPrompt accepts a bare tool array and emits no PTC section'
   const fromArray = buildToolsSystemPrompt([tool])
   assert.equal(fromArray, buildInitToolsPrompt([tool]), 'array input should match the legacy builder')
   assert.ok(fromArray.includes('- read('))
-  assert.ok(!fromArray.includes('PTC 模式'), 'no PTC section without ptcTools')
+  assert.ok(!fromArray.includes('PTC 模式'), 'no PTC section')
+  assert.ok(!fromArray.includes('ptcTools'), 'no ptcTools list')
   assert.ok(!fromArray.includes('## 2) DSH 运行时上下文'), 'no runtime section without runtimeContext')
 })
 
-test('buildToolsSystemPrompt PTC example is valid JSON and uses the real tools.<name> API', () => {
+test('buildToolsSystemPrompt ignores legacy ptcTools and never emits a PTC section or run_code example', () => {
   const result = {
-    tools: [{ name: 'run_code', description: 'Run', parameters: { type: 'object', properties: {} } }],
+    tools: [{ name: 'dsh_delegate', description: 'Delegate', parameters: { type: 'object', properties: {} } }],
     ptcTools: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }],
   }
   const prompt = buildToolsSystemPrompt(result)
-  const marker = '调用示例：'
-  const fenceStart = prompt.indexOf('```json', prompt.indexOf(marker))
-  assert.ok(fenceStart >= 0, 'PTC example fence present')
-  const bodyStart = prompt.indexOf('\n', fenceStart) + 1
-  const fenceEnd = prompt.indexOf('```', bodyStart)
-  const json = prompt.slice(bodyStart, fenceEnd).trim()
-  const parsed = JSON.parse(json)
-  assert.equal(parsed.dsh_action, 'call')
-  assert.equal(parsed.name, 'run_code')
-  assert.ok(parsed.arguments.code.includes('await tools.read('), parsed.arguments.code)
-  assert.ok(typeof parsed.arguments.description === 'string' && parsed.arguments.description.length > 0)
+  assert.ok(!prompt.includes('PTC 模式'), 'no PTC section')
+  assert.ok(!prompt.includes('ptcTools'), 'ptcTools must be ignored')
+  assert.ok(!prompt.includes('"name":"run_code"'), 'no run_code call example')
+  assert.ok(!prompt.includes('- run_code('), 'run_code must not be a callable tool')
+  assert.ok(!prompt.includes('- read('), 'ptcTools must not leak into tools list')
+  assert.ok(prompt.includes('dsh_delegate'))
+  assert.ok(prompt.includes('async: true'))
+  assert.ok(prompt.includes('dsh_delegate_status'))
+})
+
+test('buildToolsSystemPrompt renders a project instructions section when present', () => {
+  const result = {
+    tools: [{ name: 'read', description: 'Read a file', parameters: { type: 'object', properties: {} } }],
+    projectInstructions: {
+      sources: ['D:/proj/AGENTS.md'],
+      content: 'PROJECT RULES BODY',
+      truncated: true,
+    },
+  }
+  const prompt = buildToolsSystemPrompt(result)
+  assert.ok(prompt.includes('## 项目指令（AGENTS.md / CLAUDE.md）'))
+  assert.ok(prompt.includes('PROJECT RULES BODY'))
+  assert.ok(prompt.includes('D:/proj/AGENTS.md'))
+  assert.ok(prompt.includes('已截断'))
+})
+
+test('buildToolsSystemPrompt hints async delegation for long tasks', () => {
+  const prompt = buildToolsSystemPrompt([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  assert.ok(prompt.includes('async: true'))
+  assert.ok(prompt.includes('dsh_delegate_status'))
+})
+
+test('buildToolsSystemPrompt mentions dsh_attach_file and the delegate context brief', () => {
+  const prompt = buildToolsSystemPrompt([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  assert.ok(prompt.includes('dsh_attach_file'))
+  assert.ok(prompt.includes('增量简报'))
+})
+
+test('buildToolsSystemPrompt never renders presentationMode in the runtime context', () => {
+  const result = {
+    tools: [{ name: 'dsh_delegate', description: 'Delegate', parameters: { type: 'object', properties: {} } }],
+    runtimeContext: { cwd: '/w', sandboxMode: 'danger-full-access', approvalPolicy: 'never', presentationMode: 'both' },
+  }
+  const prompt = buildToolsSystemPrompt(result)
+  assert.ok(prompt.includes('工作目录 (cwd)：/w'))
+  assert.ok(prompt.includes('sandboxMode)：danger-full-access'))
+  assert.ok(prompt.includes('approvalPolicy)：never'))
+  assert.ok(!prompt.includes('presentationMode'), 'presentationMode must never appear')
+  assert.ok(!prompt.includes('工具呈现模式'), 'presentationMode label must never appear')
 })

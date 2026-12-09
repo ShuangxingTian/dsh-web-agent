@@ -13,6 +13,18 @@
  * persisted per origin in localStorage, theme in chrome.storage.local.
  */
 
+import {
+  DEFAULT_ENABLED_GROUPS,
+  GROUP_LABELS,
+  PERMISSION_LABELS,
+  TOOL_GROUPS,
+  isPermissionMode,
+  nextPermissionMode,
+  normalizeEnabledGroups,
+  type PermissionMode,
+  type ToolGroup,
+} from './tool-policy.js'
+
 export type BarStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
 
 export type FloatingBarTheme = 'light' | 'dark'
@@ -23,7 +35,9 @@ export interface PendingItem {
 }
 
 export interface FloatingBarCallbacks {
-  onToggleAutoApprove: (enabled: boolean) => void
+  onCyclePermissionMode: (mode: PermissionMode) => void
+  onGroupsChanged: (groups: Record<ToolGroup, boolean>) => void
+  onFoldProcessChange: (enabled: boolean) => void
   onInjectTools: () => void
   onHandoff: () => void
   onReconnect: () => void
@@ -41,6 +55,14 @@ export interface FloatingBarHandle {
   setConnected(connected: boolean): void
   /** Show/hide the dynamic red "中断" (interrupt) button while a tool call runs. */
   setExecuting(executing: boolean): void
+  /** Current three-tier permission mode. */
+  getPermissionMode(): PermissionMode
+  /** Current enabled tool-group switches. */
+  getEnabledGroups(): Record<ToolGroup, boolean>
+  /** Whether auto-folding (CSS message compaction) is enabled. */
+  getFoldProcess(): boolean
+  /** Current UI theme. */
+  getTheme(): FloatingBarTheme
   /** Show the pending tool list (with optional purpose), expand the drawer and show the count badge. */
   showPendingApproval(items: readonly PendingItem[]): void
   /** Hide the pending section and badge (also collapses the drawer). */
@@ -50,6 +72,10 @@ export interface FloatingBarHandle {
 const POS_KEY = 'dsh-web-agent-bar-pos'
 const THEME_KEY = 'floatingBarTheme'
 const LOGS_KEY_PREFIX = 'dsh-web-agent:logs:'
+const PERMISSION_KEY = 'permissionMode'
+const GROUPS_KEY = 'toolGroups'
+const FOLD_KEY = 'foldProcess'
+const OLD_AUTO_KEY = 'autoApprove'
 const MAX_LOGS = 50
 const MARGIN = 8
 const DRAG_THRESHOLD = 4
@@ -191,6 +217,14 @@ export function createFloatingBar(
       }
       button:hover { background: var(--btn-hover); }
       button.on { background: #1d6f42; border-color: #2ea043; color: #fff; }
+      button.perm-ask { background: rgba(210,153,34,0.18); border-color: #d29922; color: var(--fg); }
+      button.perm-readonly { background: rgba(56,139,253,0.18); border-color: #388bfd; color: var(--fg); }
+      button.perm-full { background: #1d6f42; border-color: #2ea043; color: #fff; }
+      .groups { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+      .groups-title { width: 100%; font-size: 10px; color: var(--muted); }
+      .group-pill { font-size: 10px; padding: 2px 7px; opacity: 0.5; }
+      .group-pill.on { opacity: 1; background: #1d6f42; border-color: #2ea043; color: #fff; }
+      .fold-row { margin-top: 6px; display: flex; }
       button.danger { background: #da3633; border-color: #f85149; color: #fff; font-weight: 600; }
       button.danger:hover { background: #b62324; }
       .icon-btn { padding: 4px 7px; }
@@ -246,7 +280,7 @@ export function createFloatingBar(
       <div class="pill" id="pill">
         <button class="conn-dot" id="conn-dot" title="未连接 DSH · 点击重连"></button>
         <button id="inject">注入工具</button>
-        <button id="toggle-auto" title="权限模式：请求权限 / 完全权限">请求权限</button>
+        <button id="toggle-auto" class="perm-ask" title="权限模式：请求权限（点击切换）">请求权限</button>
         <button id="handoff" title="生成本会话的接力上下文，供新会话继续">跨会话接力</button>
         <button id="interrupt" class="danger hidden" title="中止当前正在执行的工具调用">中断</button>
         <button id="theme" class="icon-btn" title="当前暗色 · 点击切换亮色">☾</button>
@@ -260,6 +294,8 @@ export function createFloatingBar(
           </div>
           <button id="clear">清空</button>
         </div>
+        <div class="groups" id="groups"></div>
+        <div class="fold-row"><button id="fold-toggle" class="group-pill on" title="切换是否自动折叠工具调用/回填/注入过程">折叠过程: 开</button></div>
         <div class="pending hidden" id="pending">
           <div class="pending-title" id="pending-title">待执行 0 个工具</div>
           <div class="tags" id="pending-tags"></div>
@@ -295,9 +331,13 @@ export function createFloatingBar(
   const approveBtn = q<HTMLButtonElement>('approve')
   const dismissBtn = q<HTMLButtonElement>('dismiss')
   const logsEl = q<HTMLDivElement>('logs')
+  const groupsEl = q<HTMLDivElement>('groups')
+  const foldToggle = q<HTMLButtonElement>('fold-toggle')
 
   const logs: LogEntry[] = []
-  let autoApprove = false
+  let permissionMode: PermissionMode = 'ask'
+  let groups: Record<ToolGroup, boolean> = { ...DEFAULT_ENABLED_GROUPS }
+  let foldProcess = true
   let drawerOpen = false
   let pending: readonly PendingItem[] = []
   let currentLeft = MARGIN
@@ -306,6 +346,7 @@ export function createFloatingBar(
 
   // Synchronise the default visual state with the (request-approval) default.
   autoBtn.textContent = '请求权限'
+  autoBtn.classList.add('perm-ask')
   connDot.style.background = DISCONNECTED_COLOR
 
   // ---------------------------------------------------------------------
@@ -321,6 +362,117 @@ export function createFloatingBar(
   }
   applyTheme('dark')
   loadStoredTheme((stored) => applyTheme(stored))
+
+  // ---------------------------------------------------------------------
+  // Permission mode (ask / readonly / full), persisted in chrome.storage.local
+  // ---------------------------------------------------------------------
+  const applyPermission = (mode: PermissionMode): void => {
+    permissionMode = mode
+    autoBtn.textContent = PERMISSION_LABELS[mode]
+    autoBtn.title = '权限模式：' + PERMISSION_LABELS[mode] + '（点击切换）'
+    autoBtn.classList.remove('perm-ask', 'perm-readonly', 'perm-full')
+    autoBtn.classList.add('perm-' + mode)
+  }
+  applyPermission('ask')
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local
+        .get([PERMISSION_KEY, OLD_AUTO_KEY])
+        .then((stored) => {
+          const rec = (stored ?? {}) as Record<string, unknown>
+          if (isPermissionMode(rec[PERMISSION_KEY])) applyPermission(rec[PERMISSION_KEY])
+          else if (typeof rec[OLD_AUTO_KEY] === 'boolean') applyPermission(rec[OLD_AUTO_KEY] ? 'full' : 'ask')
+        })
+        .catch(() => undefined)
+    }
+  } catch {
+    // storage unavailable
+  }
+
+  // ---------------------------------------------------------------------
+  // Tool groups (drawer switches), persisted in chrome.storage.local
+  // ---------------------------------------------------------------------
+  const renderGroups = (): void => {
+    groupsEl.replaceChildren()
+    const title = document.createElement('span')
+    title.className = 'groups-title'
+    title.textContent = '工具分组'
+    groupsEl.append(title)
+    for (const group of TOOL_GROUPS) {
+      const btn = document.createElement('button')
+      btn.className = 'group-pill' + (groups[group] ? ' on' : '')
+      btn.dataset.group = group
+      btn.textContent = GROUP_LABELS[group]
+      btn.title = '点击切换「' + GROUP_LABELS[group] + '」分组'
+      btn.addEventListener('click', () => {
+        groups = { ...groups, [group]: !groups[group] }
+        renderGroups()
+        try {
+          if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+            void chrome.storage.local.set({ [GROUPS_KEY]: groups }).catch(() => undefined)
+          }
+        } catch {
+          // ignore
+        }
+        callbacks.onGroupsChanged({ ...groups })
+      })
+      groupsEl.append(btn)
+    }
+  }
+  renderGroups()
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local
+        .get(GROUPS_KEY)
+        .then((stored) => {
+          const rec = (stored ?? {}) as Record<string, unknown>
+          groups = normalizeEnabledGroups(rec[GROUPS_KEY])
+          renderGroups()
+        })
+        .catch(() => undefined)
+    }
+  } catch {
+    // ignore
+  }
+
+  // ---------------------------------------------------------------------
+  // Auto-fold bridge messages toggle, persisted in chrome.storage.local
+  // ---------------------------------------------------------------------
+  const applyFold = (enabled: boolean): void => {
+    foldProcess = enabled
+    foldToggle.textContent = '折叠过程: ' + (enabled ? '开' : '关')
+    foldToggle.classList.toggle('on', enabled)
+    foldToggle.title = enabled ? '当前已开启自动折叠，点击关闭' : '当前已关闭自动折叠，点击开启'
+    try {
+      callbacks.onFoldProcessChange(enabled)
+    } catch {
+      // ignore
+    }
+  }
+  applyFold(true)
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local
+        .get(FOLD_KEY)
+        .then((stored) => {
+          const rec = (stored ?? {}) as Record<string, unknown>
+          if (typeof rec[FOLD_KEY] === 'boolean') applyFold(rec[FOLD_KEY])
+        })
+        .catch(() => undefined)
+    }
+  } catch {
+    // ignore
+  }
+  foldToggle.addEventListener('click', () => {
+    applyFold(!foldProcess)
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        void chrome.storage.local.set({ [FOLD_KEY]: foldProcess }).catch(() => undefined)
+      }
+    } catch {
+      // ignore
+    }
+  })
 
   // ---------------------------------------------------------------------
   // Status + logs
@@ -532,11 +684,16 @@ export function createFloatingBar(
   })
 
   autoBtn.addEventListener('click', () => {
-    autoApprove = !autoApprove
-    autoBtn.textContent = autoApprove ? '完全权限' : '请求权限'
-    autoBtn.title = autoApprove ? '权限模式：完全权限' : '权限模式：请求权限'
-    autoBtn.classList.toggle('on', autoApprove)
-    callbacks.onToggleAutoApprove(autoApprove)
+    const next = nextPermissionMode(permissionMode)
+    applyPermission(next)
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        void chrome.storage.local.set({ [PERMISSION_KEY]: next }).catch(() => undefined)
+      }
+    } catch {
+      // ignore
+    }
+    callbacks.onCyclePermissionMode(next)
   })
 
   injectBtn.addEventListener('click', () => callbacks.onInjectTools())
@@ -652,6 +809,10 @@ export function createFloatingBar(
     appendLog,
     setConnected,
     setExecuting,
+    getPermissionMode: () => permissionMode,
+    getEnabledGroups: () => ({ ...groups }),
+    getFoldProcess: () => foldProcess,
+    getTheme: () => theme,
     showPendingApproval,
     hidePendingApproval,
   }

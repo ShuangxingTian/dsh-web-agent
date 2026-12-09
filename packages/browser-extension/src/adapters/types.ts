@@ -1,4 +1,4 @@
-import type { SiteCapabilities, SiteId, WebAttachment } from '@dsh-web-agent/protocol'
+import type { SiteCapabilities, SiteId } from '@dsh-web-agent/protocol'
 
 export interface LatestResponseSnapshot {
   readonly messageId: string
@@ -25,10 +25,12 @@ export interface SiteAdapter {
   isLoggedIn(): boolean
   isGenerating(): boolean
   fillPrompt(text: string): Promise<void>
-  attachFiles?(files: readonly WebAttachment[]): Promise<void>
+  attachFiles?(files: File[]): Promise<boolean>
   submit(): Promise<void>
   stop(): Promise<void>
   startNewChat(): Promise<void>
+  /** Per-message bubble containers (not whole-page wrappers), in DOM order. */
+  getMessageElements?(): { element: HTMLElement; role: 'user' | 'assistant' }[]
   readLatestResponse(): LatestResponseSnapshot | null
 }
 
@@ -79,6 +81,52 @@ export async function setPromptText(el: HTMLElement, text: string): Promise<void
   }
   el.textContent = text
   el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }))
+}
+
+/**
+ * Attach local files to a site by writing them into the page's file input and
+ * dispatching change, falling back to pasting/dropping a DataTransfer onto the
+ * editor. Returns whether a delivery path was attempted.
+ */
+export async function attachFilesToSite(
+  files: File[],
+  promptSelectors: readonly string[],
+): Promise<boolean> {
+  if (files.length === 0) return true
+  const dataTransfer = new DataTransfer()
+  for (const file of files) dataTransfer.items.add(file)
+
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]')
+  if (input) {
+    try {
+      input.files = dataTransfer.files
+    } catch {
+      // some sites wrap files in a read-only FileList; change still reaches listeners
+    }
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+    return true
+  }
+
+  const editor = queryFirst<HTMLElement>(promptSelectors)?.element
+  if (!editor) return false
+  editor.focus()
+  let delivered = false
+  try {
+    const paste = new ClipboardEvent('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(paste, 'clipboardData', { value: dataTransfer })
+    editor.dispatchEvent(paste)
+    delivered = true
+  } catch {
+    // ignore
+  }
+  try {
+    const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer })
+    editor.dispatchEvent(drop)
+    delivered = true
+  } catch {
+    // ignore
+  }
+  return delivered
 }
 
 function hashString(value: string): string {

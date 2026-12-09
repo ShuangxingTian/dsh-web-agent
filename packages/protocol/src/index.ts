@@ -140,6 +140,14 @@ export interface ExposedToolSchema {
   readonly parameters: Record<string, unknown>
 }
 
+/** One local file attached to the web AI conversation (base64 payload). */
+export interface ToolAttachment {
+  readonly name: string
+  readonly mimeType: string
+  readonly base64: string
+  readonly size: number
+}
+
 export interface ToolsListParams {
   readonly siteId: SiteId
   readonly tabId: number
@@ -162,6 +170,16 @@ export interface SkillCatalogEntry {
   readonly resourceBase?: string
 }
 
+/** Loaded project instruction files (AGENTS.md / CLAUDE.md), already truncated. */
+export interface ProjectInstructions {
+  /** Absolute paths of the contributing instruction files. */
+  readonly sources: readonly string[]
+  /** Concatenated instruction content, capped for the prompt. */
+  readonly content: string
+  /** True when content was cut; read the full file(s) via run_code. */
+  readonly truncated?: boolean
+}
+
 export interface ToolsListResult {
   /** Tools the web AI may call directly at the top level. */
   readonly tools: readonly ExposedToolSchema[]
@@ -171,6 +189,8 @@ export interface ToolsListResult {
   readonly skills?: readonly SkillCatalogEntry[]
   /** Under PTC mode: native tools callable from inside a run_code program. */
   readonly ptcTools?: readonly ExposedToolSchema[]
+  /** Project instructions (AGENTS.md / CLAUDE.md) discovered from the session cwd. */
+  readonly projectInstructions?: ProjectInstructions
 }
 
 export interface ToolCallParams {
@@ -189,6 +209,8 @@ export interface ToolCallResult {
   readonly spillPath?: string
   /** Present only when the live runtime context / skill list changed since the last sync. */
   readonly contextUpdate?: string
+  /** Local files to attach to the web AI conversation (base64; not part of content). */
+  readonly attachments?: readonly ToolAttachment[]
 }
 
 export interface ToolAbortParams {
