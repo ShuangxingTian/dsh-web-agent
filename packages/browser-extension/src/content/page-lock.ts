@@ -12,6 +12,16 @@ export type PageLockOwner = 'tool-batch' | 'web-turn'
 
 export type PageLockState = 'idle' | PageLockOwner
 
+/**
+ * Status to report on (re-)registration: locked page is genuinely busy;
+ * otherwise idle when logged in, logged_out when not. Pure helper so the
+ * content entry stays wiring-only and this stays unit-testable.
+ */
+export function pageRegisterStatus(locked: boolean, loggedIn: boolean): 'busy' | 'idle' | 'logged_out' {
+  if (locked) return 'busy'
+  return loggedIn ? 'idle' : 'logged_out'
+}
+
 export class PageLock {
   private currentOwner: PageLockOwner | null = null
   private activeGeneration: number | null = null

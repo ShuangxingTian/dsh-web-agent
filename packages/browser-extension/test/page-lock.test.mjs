@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { PageLock } from '../dist/content/page-lock.js'
+import { PageLock, pageRegisterStatus } from '../dist/content/page-lock.js'
 
 test('PageLock: 3-state machine with monotonic generation tokens', () => {
   const lock = new PageLock()
@@ -33,4 +33,11 @@ test('PageLock: 3-state machine with monotonic generation tokens', () => {
   assert.equal(lock.release(g1), false, 'old generation cannot release the new lock')
   assert.equal(lock.owner(), 'web-turn')
   assert.equal(lock.release(g2), true)
+})
+
+test('pageRegisterStatus reports real lock state for reconnect registration', () => {
+  assert.equal(pageRegisterStatus(true, true), 'busy')
+  assert.equal(pageRegisterStatus(true, false), 'busy')
+  assert.equal(pageRegisterStatus(false, true), 'idle')
+  assert.equal(pageRegisterStatus(false, false), 'logged_out')
 })

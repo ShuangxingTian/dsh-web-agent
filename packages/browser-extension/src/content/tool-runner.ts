@@ -142,27 +142,64 @@ function formatElapsed(ms: number): string {
   return (ms / 1000).toFixed(1) + 's'
 }
 
+/**
+ * Calls that are stateless enough to run concurrently within one batch:
+ * isolated delegations, delegate status polls, skill loads and cancels.
+ * Session-mode delegations and attach-file keep serial semantics.
+ */
+export function isParallelSafeCall(call: ParsedWebToolCall): boolean {
+  if (call.name === 'dsh_delegate_status' || call.name === 'dsh_get_skill' || call.name === 'dsh_delegate_cancel') {
+    return true
+  }
+  if (call.name === 'dsh_delegate') {
+    return (call.arguments as { mode?: unknown } | undefined)?.mode === 'isolated'
+  }
+  return false
+}
+
 export class ToolRunner {
-  private activeCallId: string | null = null
+  private readonly activeCallIds = new Set<string>()
+  private readonly interruptResolvers = new Map<string, () => void>()
   private abortRequested = false
   private running = false
   private pendingCalls: ParsedWebToolCall[] | null = null
   private lastObservedKey = ''
   private lastObservedAt = 0
   private readonly processedKeys = new Set<string>()
+  /** Message ids handed over from Direction-B turns (never re-picked by Direction A). */
+  private readonly postTurnMessageIds = new Set<string>()
+  /** Message keys whose cancel blocks already went through the bypass. */
+  private readonly bypassedCancelKeys = new Set<string>()
   private pendingReplies: PendingReply[] = []
   private preexistingMessageId = ''
   private callSeq = 0
-  private interruptResolve: (() => void) | null = null
 
   /** Bounded FIFO membership: remember keys, forgetting the oldest past the cap. */
-  private markProcessed(key: string): void {
-    this.processedKeys.add(key)
-    while (this.processedKeys.size > MAX_PROCESSED_KEYS) {
-      const oldest = this.processedKeys.values().next().value as string | undefined
+  private markBounded(set: Set<string>, key: string): void {
+    set.add(key)
+    while (set.size > MAX_PROCESSED_KEYS) {
+      const oldest = set.values().next().value as string | undefined
       if (oldest === undefined) break
-      this.processedKeys.delete(oldest)
+      set.delete(oldest)
     }
+  }
+
+  private markProcessed(key: string): void {
+    this.markBounded(this.processedKeys, key)
+  }
+
+  private keyFor(messageId: string, text: string): string {
+    return `${messageId}:${text.length}:${text.slice(-64)}`
+  }
+
+  /**
+   * Register a Direction-B reply message as handled so Direction A never
+   * picks it up afterwards. With text, the exact poll key is marked; the
+   * messageId alone is also remembered for not-yet-stable snapshots.
+   */
+  markMessageProcessed(messageId: string, text?: string): void {
+    if (typeof text === 'string') this.markProcessed(this.keyFor(messageId, text))
+    this.markBounded(this.postTurnMessageIds, messageId)
   }
 
   /**
@@ -179,7 +216,7 @@ export class ToolRunner {
     const interruptPromise = new Promise<undefined>((resolve) => {
       resolveInterrupt = () => resolve(undefined)
     })
-    this.interruptResolve = resolveInterrupt
+    this.interruptResolvers.set(params.callId, resolveInterrupt)
     try {
       const raced = await Promise.race([
         this.rpc.callTool(params),
@@ -197,7 +234,7 @@ export class ToolRunner {
       }
     } finally {
       if (timer) clearTimeout(timer)
-      if (this.interruptResolve === resolveInterrupt) this.interruptResolve = null
+      if (this.interruptResolvers.get(params.callId) === resolveInterrupt) this.interruptResolvers.delete(params.callId)
     }
   }
 
@@ -227,10 +264,87 @@ export class ToolRunner {
   primeInitial(snapshot: LatestResponseSnapshot | null): void {
     if (!snapshot) return
     this.preexistingMessageId = snapshot.messageId
-    const initialKey = `${snapshot.messageId}:${snapshot.text.length}:${snapshot.text.slice(-64)}`
+    const initialKey = this.keyFor(snapshot.messageId, snapshot.text)
     this.lastObservedKey = initialKey
     this.lastObservedAt = this.now()
     this.markProcessed(initialKey)
+  }
+
+  /**
+   * Detect a completed, stable, not-yet-processed tool-call message.
+   * Updates the stability window even while busy (so the cancel bypass can
+   * measure stability during a long-running batch). Does not mark processed.
+   */
+  private detectStableCalls(): { key: string; calls: ParsedWebToolCall[] } | null {
+    const snap = this.adapter.readLatestResponse()
+    if (!snap || !snap.text) return null
+    if (snap.messageId === this.preexistingMessageId) return null
+    const key = this.keyFor(snap.messageId, snap.text)
+    if (this.postTurnMessageIds.has(snap.messageId)) {
+      // Direction-B reply: consume it here so Direction A never picks it up.
+      this.postTurnMessageIds.delete(snap.messageId)
+      this.markProcessed(key)
+      return null
+    }
+    if (key !== this.lastObservedKey) {
+      this.lastObservedKey = key
+      this.lastObservedAt = this.now()
+      return null
+    }
+    if (!snap.isComplete || this.now() - this.lastObservedAt < STABLE_WINDOW_MS) return null
+    if (this.processedKeys.has(key)) return null
+    const calls = parseToolCallsFromText(snap.text)
+    return calls.length > 0 ? { key, calls } : null
+  }
+
+  /**
+   * Control bypass: a fresh dsh_delegate_cancel block that arrives while a
+   * long batch (e.g. a 300s delegate_status poll) is running is dispatched
+   * straight to the gateway without the tool-batch lock, and the blocking
+   * in-flight calls are aborted so the cancel takes effect immediately.
+   */
+  private tryCancelBypass(key: string, calls: readonly ParsedWebToolCall[]): void {
+    const cancels = calls.filter((c) => c.name === 'dsh_delegate_cancel')
+    if (cancels.length === 0) return
+    if (cancels.length === calls.length) {
+      this.markProcessed(key)
+    } else if (!this.bypassedCancelKeys.has(key)) {
+      this.markBounded(this.bypassedCancelKeys, key)
+    } else {
+      return
+    }
+    for (const call of cancels) this.dispatchCancelBypass(call)
+    this.abortInFlightCalls()
+  }
+
+  private dispatchCancelBypass(call: ParsedWebToolCall): void {
+    const callId = `web-${this.now()}-cancel-${++this.callSeq}`
+    const targetSessionId = this.deps.getTargetSessionId()
+    this.ui.appendLog(`⏭ 检测到取消指令，直连派发 ${call.name}`, 'warn')
+    void this.rpc
+      .callTool({
+        callId,
+        name: call.name,
+        args: call.arguments,
+        siteId: this.adapter.id,
+        ...(targetSessionId ? { targetSessionId } : {}),
+      })
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+  }
+
+  /** Abort every in-flight guarded call (resolve guards + bridge aborts). */
+  private abortInFlightCalls(): void {
+    this.abortRequested = true
+    for (const resolve of this.interruptResolvers.values()) resolve()
+    const targetSessionId = this.deps.getTargetSessionId()
+    for (const callId of this.activeCallIds) {
+      void this.rpc
+        .abortTool({ callId, ...(targetSessionId ? { targetSessionId } : {}) })
+        .catch(() => undefined)
+    }
   }
 
   /** One watcher tick: detect a completed assistant message with tool calls. */
@@ -238,23 +352,23 @@ export class ToolRunner {
     const pageHeld = this.deps.pageLock
       ? this.deps.pageLock.owner() !== null
       : this.deps.isTurnActive?.()
+    const detected = this.detectStableCalls()
+    if (!detected) return
+    const { key } = detected
+    let { calls } = detected
     if (this.running || this.pendingCalls !== null || pageHeld) {
+      this.tryCancelBypass(key, calls)
       return
     }
-    const snap = this.adapter.readLatestResponse()
-    if (!snap || !snap.text) return
-    if (snap.messageId === this.preexistingMessageId) return
-    const key = `${snap.messageId}:${snap.text.length}:${snap.text.slice(-64)}`
-    if (key !== this.lastObservedKey) {
-      this.lastObservedKey = key
-      this.lastObservedAt = this.now()
-      return
+    if (this.bypassedCancelKeys.has(key)) {
+      // Cancels in this message already went through the bypass; run the rest.
+      this.bypassedCancelKeys.delete(key)
+      calls = calls.filter((c) => c.name !== 'dsh_delegate_cancel')
+      if (calls.length === 0) {
+        this.markProcessed(key)
+        return
+      }
     }
-    if (!snap.isComplete || this.now() - this.lastObservedAt < STABLE_WINDOW_MS) return
-    if (this.processedKeys.has(key)) return
-
-    const calls = parseToolCallsFromText(snap.text)
-    if (calls.length === 0) return
     this.markProcessed(key)
 
     const mode = this.ui.getPermissionMode()
@@ -282,20 +396,14 @@ export class ToolRunner {
     this.ui.setStatus('已跳过本次调用', 'idle')
   }
 
-  /** Interrupt the in-flight call, if any (floating-bar callback). */
+  /** Interrupt all in-flight calls, if any (floating-bar callback). */
   interruptActive(): void {
-    const callId = this.activeCallId
-    if (!callId) {
+    if (this.activeCallIds.size === 0) {
       this.ui.setStatus('当前没有可中断的调用', 'warn')
       return
     }
-    this.abortRequested = true
-    this.interruptResolve?.()
     this.ui.setStatus('正在中断工具执行...', 'warn', false)
-    const targetSessionId = this.deps.getTargetSessionId()
-    void this.rpc
-      .abortTool({ callId, ...(targetSessionId ? { targetSessionId } : {}) })
-      .catch(() => undefined)
+    this.abortInFlightCalls()
   }
 
   /** Deliver parked replies once the input box is free (floating-bar callback). */
@@ -394,22 +502,23 @@ export class ToolRunner {
     this.deps.reportState('busy')
 
     try {
-      const results: ToolCallResult[] = []
-      const collectedAttachments: ToolAttachment[] = []
+      const results: ToolCallResult[] = new Array(calls.length)
+      const attachmentsByIndex: ToolAttachment[][] = calls.map(() => [])
       const groups = this.ui.getEnabledGroups()
       let aborted = false
-      for (let i = 0; i < calls.length; i++) {
-        const call = calls[i]
-        const callId = `web-${this.now()}-${i}-${++this.callSeq}`
+      let completed = 0
+
+      const runOne = async (call: ParsedWebToolCall, index: number): Promise<void> => {
+        const callId = `web-${this.now()}-${index}-${++this.callSeq}`
         const startedAt = this.now()
         const blockReason = groupBlockReason(call.name, call.arguments, groups)
         if (blockReason) {
           this.ui.appendLog(`⛔ ${call.name}：${blockReason}`, 'warn')
-          results.push({ callId, content: blockReason, isError: true })
-          continue
+          results[index] = { callId, content: blockReason, isError: true }
+          completed += 1
+          return
         }
-        this.activeCallId = callId
-        // Start log + top status: "name：summary" (busy). No aggregate "N tools" line.
+        this.activeCallIds.add(callId)
         this.ui.setStatus(`${call.name}：${summarizeCall(call)}`, 'busy')
         this.ui.setExecuting(true)
         let res: ToolsCallResponse
@@ -425,34 +534,33 @@ export class ToolRunner {
           // One call's failure must not discard the rest of the batch.
           res = { ok: false, error: err instanceof Error ? err.message : String(err) }
         }
-        this.ui.setExecuting(false)
-        this.activeCallId = null
+        this.activeCallIds.delete(callId)
+        if (this.activeCallIds.size === 0) this.ui.setExecuting(false)
         const elapsed = formatElapsed(this.now() - startedAt)
         const result: ToolCallResult | undefined = res.ok ? res.result : undefined
         const failed = !result || Boolean(result.isError)
         if (result) {
           if (!result.isError) this.ui.setConnected(true)
-          results.push(result)
+          results[index] = result
         } else if (!res.ok) {
           if (res.error?.includes('WebSocket not connected')) this.ui.setConnected(false)
-          results.push({
+          results[index] = {
             callId,
             content: res.error ?? 'Bridge call failed',
             isError: true,
-          })
+          }
         }
-
         // Attachments are delivered together with the reply (deferred when the
         // user is still typing), never attached mid-loop.
         const callAttachments = result?.attachments
         if (callAttachments && callAttachments.length > 0) {
-          for (const attachment of callAttachments) collectedAttachments.push(attachment)
+          attachmentsByIndex[index] = [...callAttachments]
         }
-
+        completed += 1
         if (this.abortRequested) {
           this.ui.appendLog(`已中断 ${call.name}（${elapsed}）`, 'warn')
           aborted = true
-          break
+          return
         }
         if (failed) {
           const rawErr = result ? result.content : !res.ok ? res.error : '未知错误'
@@ -461,6 +569,29 @@ export class ToolRunner {
           this.ui.appendLog(`✓ ${call.name}（${elapsed}）`, 'idle')
         }
       }
+
+      // Dispatch consecutive parallel-safe calls as one Promise.all segment;
+      // stateful calls stay serial barriers. Results keep original order.
+      let cursor = 0
+      while (cursor < calls.length) {
+        if (this.abortRequested) { aborted = true; break }
+        if (isParallelSafeCall(calls[cursor])) {
+          const segment: number[] = []
+          while (cursor < calls.length && isParallelSafeCall(calls[cursor])) segment.push(cursor++)
+          if (segment.length === 1) {
+            await runOne(calls[segment[0]], segment[0])
+          } else {
+            this.ui.setStatus(`并行执行 ${segment.length} 个工具…`, 'busy')
+            await Promise.all(segment.map((idx) => runOne(calls[idx], idx)))
+            this.ui.setStatus(`并行已完成 ${completed}/${calls.length} 个工具`, 'busy', false)
+          }
+        } else {
+          await runOne(calls[cursor], cursor)
+          cursor += 1
+        }
+        if (aborted) break
+      }
+      const collectedAttachments: ToolAttachment[] = attachmentsByIndex.flat()
 
       if (aborted) {
         this.ui.setStatus('已中断', 'warn', false)
@@ -493,7 +624,7 @@ export class ToolRunner {
       this.running = false
       this.pendingCalls = null
       this.abortRequested = false
-      this.activeCallId = null
+      this.activeCallIds.clear()
       this.ui.setExecuting(false)
       if (generation !== null) this.deps.pageLock?.release(generation)
       this.deps.reportState(this.adapter.isLoggedIn() ? 'idle' : 'logged_out')

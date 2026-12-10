@@ -10,7 +10,7 @@ import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/inde
 import { MSG, type ReconnectResponse, type TabRegisterResponse, type ToolsCallResponse, type ToolsListResponse } from '../shared/messages.js'
 import { createFloatingBar } from '../ui/floating-bar.js'
 import { buildHandoffPrompt, buildToolsSystemPrompt } from './prompt-builder.js'
-import { PageLock } from './page-lock.js'
+import { PageLock, pageRegisterStatus } from './page-lock.js'
 import { ToolRunner, type ToolRunnerRpc } from './tool-runner.js'
 import { TurnExecutor } from './turn-executor.js'
 import { PERMISSION_LABELS, filterToolsByGroups } from './tool-policy.js'
@@ -133,6 +133,7 @@ function bootstrapContentScript(): void {
     reportState,
     setStatus: (text, level, recordLog) => ui.setStatus(text, level, recordLog),
     pageLock,
+    onTurnComplete: (snapshot) => runner.markMessageProcessed(snapshot.messageId, snapshot.text),
   })
 
   runner = new ToolRunner({
@@ -197,7 +198,7 @@ function bootstrapContentScript(): void {
   }
 
   const registerCurrentTab = (): void => {
-    const status: TabStatus = adapter.isLoggedIn() ? 'idle' : 'logged_out'
+    const status: TabStatus = pageRegisterStatus(pageLock.isLocked(), adapter.isLoggedIn())
     void chrome.runtime
       .sendMessage<TabRegisterResponse>({
         type: MSG.TabRegister,

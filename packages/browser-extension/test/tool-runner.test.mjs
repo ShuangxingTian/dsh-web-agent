@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ToolRunner } from '../dist/content/tool-runner.js'
+import { ToolRunner, isParallelSafeCall } from '../dist/content/tool-runner.js'
 import { PageLock } from '../dist/content/page-lock.js'
 
 const flush = async (times = 6) => { for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r)) }
@@ -330,4 +330,99 @@ test('processedKeys is bounded: the oldest key is forgotten past the cap', async
   h.runner.pollOnce()
   await flush()
   assert.equal(h.rpc.calls.length, 1, 'evicted key is processed again')
+})
+
+test('isParallelSafeCall classification', () => {
+  assert.equal(isParallelSafeCall({ name: 'dsh_delegate', arguments: { mode: 'isolated' } }), true)
+  assert.equal(isParallelSafeCall({ name: 'dsh_delegate', arguments: { mode: 'session' } }), false)
+  assert.equal(isParallelSafeCall({ name: 'dsh_delegate', arguments: {} }), false)
+  assert.equal(isParallelSafeCall({ name: 'dsh_delegate_status', arguments: {} }), true)
+  assert.equal(isParallelSafeCall({ name: 'dsh_get_skill', arguments: {} }), true)
+  assert.equal(isParallelSafeCall({ name: 'dsh_delegate_cancel', arguments: {} }), true)
+  assert.equal(isParallelSafeCall({ name: 'dsh_attach_file', arguments: {} }), false)
+  assert.equal(isParallelSafeCall({ name: 'read', arguments: {} }), false)
+})
+
+test('two isolated delegates dispatch truly in parallel, results keep order', async () => {
+  const h = makeHarness()
+  let releaseFirst
+  const gate = new Promise((r) => { releaseFirst = r })
+  h.rpc.handler = async (params) => {
+    if (params.args?.task === 'first') await gate
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.args.task, isError: false } }
+  }
+  const pending = h.runner.executeCalls([
+    { name: 'dsh_delegate', arguments: { mode: 'isolated', task: 'first' } },
+    { name: 'dsh_delegate', arguments: { mode: 'isolated', task: 'second' } },
+  ])
+  await flush(5)
+  assert.equal(h.rpc.calls.length, 2, 'second dispatched before first resolved')
+  releaseFirst()
+  await pending
+  const filled = h.adapter.filled.join('\n')
+  assert.ok(filled.indexOf('OK:first') < filled.indexOf('OK:second'), 'original order preserved')
+})
+
+test('two session delegates stay serial', async () => {
+  const h = makeHarness()
+  let releaseFirst
+  const gate = new Promise((r) => { releaseFirst = r })
+  h.rpc.handler = async (params) => {
+    if (params.args?.task === 'first') await gate
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.args.task, isError: false } }
+  }
+  const pending = h.runner.executeCalls([
+    { name: 'dsh_delegate', arguments: { mode: 'session', task: 'first' } },
+    { name: 'dsh_delegate', arguments: { mode: 'session', task: 'second' } },
+  ])
+  await flush(5)
+  assert.equal(h.rpc.calls.length, 1, 'second waits for first')
+  releaseFirst()
+  await pending
+  assert.equal(h.rpc.calls.length, 2)
+})
+
+test('dsh_delegate_cancel bypasses a blocking long-poll batch and unblocks it', async () => {
+  const h = makeHarness()
+  h.rpc.handler = async (params) => {
+    if (params.name === 'dsh_delegate_status') await new Promise(() => {})
+    return { ok: true, result: { callId: params.callId, content: 'JOB CANCELLED', isError: false } }
+  }
+  const batch = h.runner.executeCalls([
+    { name: 'dsh_delegate_status', arguments: { job_id: 'j1', wait_ms: 300000 } },
+  ])
+  await flush(5)
+  assert.equal(h.rpc.calls.length, 1, 'long poll in flight')
+  h.adapter.response = {
+    messageId: 'm-cancel',
+    text: toolBlock([{ name: 'dsh_delegate_cancel', arguments: { job_id: 'j1' } }]),
+    isComplete: true,
+  }
+  h.runner.pollOnce()
+  h.nowRef.value += 1000
+  h.runner.pollOnce()
+  await flush(6)
+  assert.ok(
+    h.rpc.calls.some((c) => c.name === 'dsh_delegate_cancel'),
+    'cancel dispatched via bypass while batch still running',
+  )
+  await batch
+  assert.ok(h.ui.statuses.some((s) => s.text.includes('已中断')), 'blocking poll aborted by bypass')
+})
+
+test('markMessageProcessed prevents Direction A from picking up the message', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'readonly'
+  const text = toolBlock([{ name: 'read', arguments: { path: 'a.txt' } }])
+  h.runner.markMessageProcessed('m1', text)
+  await drivePoll(h, [{ name: 'read', arguments: { path: 'a.txt' } }])
+  assert.equal(h.rpc.calls.length, 0)
+})
+
+test('markMessageProcessed by id alone also blocks pickup', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'readonly'
+  h.runner.markMessageProcessed('m2')
+  await drivePoll(h, [{ name: 'read', arguments: { path: 'a.txt' } }], 'm2')
+  assert.equal(h.rpc.calls.length, 0)
 })

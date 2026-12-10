@@ -30,6 +30,8 @@ export interface TurnExecutorDeps {
   readonly now?: () => number
   /** Shared page lock (injected by the content entry); defaults to a private one. */
   readonly pageLock?: PageLock
+  /** Called with the captured reply snapshot before the web-turn lock releases. */
+  readonly onTurnComplete?: (snapshot: { readonly messageId: string; readonly text: string }) => void
 }
 
 const STABLE_WINDOW_MS = 800
@@ -43,6 +45,7 @@ function defaultSleep(ms: number): Promise<void> {
 export class TurnExecutor {
   private activeRunId: string | null = null
   private activeAborted = false
+  private lastResponse: { messageId: string; text: string } | null = null
   private readonly sleep: (ms: number) => Promise<void>
   private readonly now: () => number
   private readonly pageLock: PageLock
@@ -84,6 +87,7 @@ export class TurnExecutor {
     }
     this.activeRunId = params.runId
     this.activeAborted = false
+    this.lastResponse = null
     this.deps.reportState('busy')
     this.deps.setStatus('正在执行 DSH 委派任务...', 'busy')
     const abortedResult = (text: string): WebRunTurnResult => ({
@@ -148,6 +152,7 @@ export class TurnExecutor {
           (!previous || current.messageId !== previous.messageId || current.text !== previous.text)
         ) {
           sawNewResponse = true
+          this.lastResponse = { messageId: current.messageId, text: current.text }
           if (current.text !== lastText) {
             lastText = current.text
             lastChangedAt = this.now()
@@ -191,6 +196,11 @@ export class TurnExecutor {
       // Generation-guarded cleanup: only clear state that is still ours.
       if (this.activeRunId === params.runId) {
         this.activeRunId = null
+        // Register the captured reply as handled BEFORE releasing the lock,
+        // so Direction A can never pick up this Direction-B response.
+        const doneSnapshot = this.lastResponse
+        this.lastResponse = null
+        if (doneSnapshot && doneSnapshot.messageId) this.deps.onTurnComplete?.(doneSnapshot)
         this.pageLock.release(generation)
         this.deps.setStatus('空闲', 'idle')
         this.deps.reportState(adapter.isLoggedIn() ? 'idle' : 'logged_out')

@@ -131,6 +131,29 @@ test('SELECTOR_BROKEN failures are reported and mapped to an error result', asyn
   assert.equal(h.executor.isRunning(), false)
 })
 
+test('onTurnComplete fires with final snapshot before lock release', async () => {
+  const h = makeExecutor({ queue: happyQueue() })
+  h.adapter.current = { messageId: 'm1', text: 'final answer', isComplete: true }
+  const pageLock = new PageLock()
+  const seen = []
+  const executor = new TurnExecutor({
+    adapter: h.adapter,
+    reportState: () => {},
+    setStatus: () => {},
+    sleep: async (ms) => { h.nowRef.value += ms },
+    now: () => h.nowRef.value,
+    pageLock,
+    onTurnComplete: (s) => seen.push({ snap: s, locked: pageLock.isLocked() }),
+  })
+  const res = await executor.runTurn(params())
+  assert.equal(res.stopReason, 'completed')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].snap.messageId, 'm1')
+  assert.equal(seen[0].snap.text, 'final answer')
+  assert.equal(seen[0].locked, true, 'callback runs before web-turn lock release')
+  assert.equal(pageLock.isLocked(), false)
+})
+
 test('abortRun on an idle executor is a no-op', async () => {
   const h = makeExecutor()
   h.executor.abortRun('run-1')
