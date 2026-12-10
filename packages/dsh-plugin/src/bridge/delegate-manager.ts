@@ -51,8 +51,20 @@ export interface DelegateJob {
   text?: string
   isError?: boolean
   finishedAt?: number
+  /** Lightweight live progress (session mode event stream). */
+  stepCount: number
+  lastTool: string | null
+  lastStep: string | null
+  lastActivityAt: number | null
   readonly done: Promise<void>
   readonly finish: () => void
+}
+
+export interface DelegateProgress {
+  readonly stepCount: number
+  readonly lastTool: string | null
+  readonly lastStep: string | null
+  readonly lastActivityAt: number | null
 }
 
 function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -100,7 +112,8 @@ function buildDelegationPrompt(rawTask: string, rawContext: string): string[] {
 
 /**
  * Really abort the host Agent's active turn/tool loop. Real DSH API is
- * `agent.cancel({ kind: 'user' }, { keepInbox: true })`; then wait briefly for
+ * `agent.cancel({ kind: 'user' }, { keepInbox: false })` (clears queued
+ * next-step/next-turn messages so nothing ghost-resumes); then wait briefly for
  * it to leave `running`. Returns ok:false (never fakes success) when the host
  * exposes no cancel API or the abort times out.
  */
@@ -171,7 +184,11 @@ export async function executeMainAgentDelegation(
   subagents: DshSubagentRunner | undefined,
   args: Record<string, unknown> | undefined,
   signal: AbortSignal,
-  options: { readonly isolatedProviderExclude?: readonly string[]; readonly isolatedDisposeTimeoutMs?: number } = {},
+  options: {
+    readonly isolatedProviderExclude?: readonly string[]
+    readonly isolatedDisposeTimeoutMs?: number
+    readonly onProgress?: (progress: DelegateProgress) => void
+  } = {},
 ): Promise<{ text: string; isError: boolean }> {
   const rawTask = typeof args?.task === 'string' ? args.task.trim() : ''
   if (!rawTask) {
@@ -245,9 +262,25 @@ export async function executeMainAgentDelegation(
   let lastAssistantBlocks: readonly DshContentBlock[] | undefined
   const streamedFallback: string[] = []
 
+  let stepCount = 0
+  let lastTool: string | null = null
+  let lastStep: string | null = null
+  let lastActivityAt: number | null = null
+
   const foldEvent = (ev: DshSessionEventLike | undefined): void => {
     if (!ev || (typeof ev.seq === 'number' && ev.seq <= startSeq)) return
+    lastStep = ev.type
+    lastActivityAt = Date.now()
+    if (isAssistantEvent(ev)) stepCount += 1
     const blocks = isAssistantEvent(ev) ? assistantMessageBlocks(ev) : undefined
+    const toolBlock = blocks?.find((b) => b.type === 'tool-call')
+    const toolName = toolBlock ? (toolBlock as { name?: unknown }).name : undefined
+    if (typeof toolName === 'string' && toolName) lastTool = toolName
+    const streamTool = ev.data?.stream?.find(
+      (r) => r.type === 'tool-call-chunks' && typeof (r as { name?: unknown }).name === 'string',
+    ) as { name?: unknown } | undefined
+    if (streamTool && typeof streamTool.name === 'string' && streamTool.name) lastTool = streamTool.name
+    options.onProgress?.({ stepCount, lastTool, lastStep, lastActivityAt })
     if (blocks) {
       lastAssistantBlocks = blocks
       streamedFallback.length = 0
@@ -348,6 +381,10 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
       sessionId: sessionIdOf(agent),
       cancelRequested: false,
       status: 'running',
+      stepCount: 0,
+      lastTool: null,
+      lastStep: null,
+      lastActivityAt: null,
       done,
       finish,
     }
@@ -370,6 +407,12 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
       const delegated = await executeMainAgentDelegation(agent, options.subagents ?? options.getSubagents?.(), args, job.controller.signal, {
         isolatedProviderExclude: options.isolatedProviderExclude,
         isolatedDisposeTimeoutMs: options.isolatedDisposeTimeoutMs,
+        onProgress: (progress) => {
+          job.stepCount = progress.stepCount
+          job.lastTool = progress.lastTool
+          job.lastStep = progress.lastStep
+          job.lastActivityAt = progress.lastActivityAt
+        },
       })
       job.text = delegated.text
       job.isError = delegated.isError
@@ -448,7 +491,17 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
       return { text: JSON.stringify({ jobId: job.id, status: 'cancelled', elapsedMs: elapsed }), isError: false }
     }
     return {
-      text: JSON.stringify({ jobId: job.id, status: 'running', elapsedMs: elapsed, startedAt: job.startedAt }),
+      text: JSON.stringify({
+        jobId: job.id,
+        status: 'running',
+        elapsedMs: elapsed,
+        startedAt: job.startedAt,
+        stepCount: job.stepCount,
+        lastTool: job.lastTool,
+        lastStep: job.lastStep,
+        lastActivityAt: job.lastActivityAt,
+        ...(job.mode === 'session' ? { inbox: getAgentInboxCounts(job.agent) } : {}),
+      }),
       isError: false,
     }
   }

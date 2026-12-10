@@ -275,7 +275,7 @@ export function registerToolBridge(
             return { callId: params.callId, content: '未知 job_id: ' + jobId, isError: true }
           }
           const waitMs = typeof params.args?.wait_ms === 'number'
-            ? Math.max(0, Math.min(params.args.wait_ms, 300000))
+            ? Math.max(0, Math.min(params.args.wait_ms, 60000))
             : 0
           await delegateManager.waitForJob(job, waitMs)
           const status = delegateManager.statusResult(job)
@@ -418,6 +418,10 @@ export function registerToolBridge(
   const unregDisconnect = gateway.onDisconnect((clientId) => {
     for (const [callId, entry] of activeCalls) {
       if (entry.clientId !== clientId) continue
+      // Really abort the delegated host turn too (bounded, non-blocking):
+      // controller.abort alone only unblocks our wait, the host would keep
+      // running the turn to completion in the background (ghost run).
+      void entry.cancelDelegate?.().catch(() => undefined)
       entry.controller.abort(new Error('Client disconnected'))
       activeCalls.delete(callId)
     }
@@ -430,6 +434,7 @@ export function registerToolBridge(
     unregAbort()
     unregDisconnect()
     for (const entry of activeCalls.values()) {
+      void entry.cancelDelegate?.().catch(() => undefined)
       entry.controller.abort(new Error('Tool bridge disposed'))
     }
     activeCalls.clear()

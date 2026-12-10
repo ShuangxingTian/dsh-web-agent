@@ -24,6 +24,7 @@ import {
   resolveService,
   startIsolatedRun,
   steerAgent,
+  tryCancelAgentSync,
   subagentsFacadeFromService,
   getSubagents,
   assembleToolNames,
@@ -332,4 +333,34 @@ test('getAgentInboxCounts counts buckets and tolerates missing/non-array inbox',
   assert.deepEqual(getAgentInboxCounts({}), { nextStep: 0, nextTurn: 0 })
   assert.deepEqual(getAgentInboxCounts({ inbox: { nextStep: [1, 2], nextTurn: [1] } }), { nextStep: 2, nextTurn: 1 })
   assert.deepEqual(getAgentInboxCounts({ inbox: { nextStep: 'nope' } }), { nextStep: 0, nextTurn: 0 })
+})
+
+function fakeCancellable() {
+  const agent = {
+    id: 'a',
+    status: 'running',
+    cancelCalls: [],
+    cancel(cause, opts) { agent.cancelCalls.push([cause, opts]); agent.status = 'idle' },
+    whenIdle: async () => {},
+  }
+  return agent
+}
+
+test('cancelAgent defaults keepInbox=false (clears queued messages), explicit true overrides', async () => {
+  const def = fakeCancellable()
+  const res = await cancelAgent(def)
+  assert.equal(res.ok, true)
+  assert.deepEqual(def.cancelCalls[0][1], { keepInbox: false })
+  const keep = fakeCancellable()
+  await cancelAgent(keep, 8000, { keepInbox: true })
+  assert.deepEqual(keep.cancelCalls[0][1], { keepInbox: true })
+})
+
+test('tryCancelAgentSync defaults keepInbox=false, explicit true overrides', () => {
+  const def = fakeCancellable()
+  assert.equal(tryCancelAgentSync(def), true)
+  assert.deepEqual(def.cancelCalls[0][1], { keepInbox: false })
+  const keep = fakeCancellable()
+  assert.equal(tryCancelAgentSync(keep, { keepInbox: true }), true)
+  assert.deepEqual(keep.cancelCalls[0][1], { keepInbox: true })
 })

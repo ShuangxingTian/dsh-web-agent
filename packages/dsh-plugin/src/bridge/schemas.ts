@@ -56,12 +56,12 @@ export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
 export const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
   name: 'dsh_delegate_status',
   description:
-    'Poll an async dsh_delegate job by job_id; optional wait_ms (max 300000) blocks until it finishes. Returns status, elapsedMs, and the full result once completed.',
+    'Poll an async dsh_delegate job by job_id; optional wait_ms (max 60000) blocks until it finishes. Returns status, elapsedMs, and the full result once completed.',
   parameters: {
     type: 'object',
     properties: {
       job_id: { type: 'string', description: 'The jobId returned by dsh_delegate({ async: true }).' },
-      wait_ms: { type: 'number', description: 'Optional max wait in milliseconds (capped at 300000).' },
+      wait_ms: { type: 'number', description: 'Optional max wait in milliseconds (capped at 60000).' },
     },
     required: ['job_id'],
   },

@@ -204,6 +204,43 @@ test('on_busy=steer on an idle session runs the normal session flow', async () =
   assert.equal(calls.steer.length, 0, 'steer not used when idle')
 })
 
+test('running session job statusResult exposes progress + inbox', async () => {
+  let handler
+  let resolveIdle
+  const idlePromise = new Promise((r) => { resolveIdle = r })
+  const progressAgent = {
+    id: 'a',
+    status: 'idle',
+    session: { id: 'a', seq: 3, header: { cwd: 'D:/p' } },
+    ctx: { on: (_ev, fn) => { handler = fn; return () => {} } },
+    inbox: { nextStep: [{}], nextTurn: [{}, {}] },
+    followup() { this.status = 'running' },
+    whenIdle: () => idlePromise,
+  }
+  const manager = createDelegateManager({})
+  const job = manager.startJob(progressAgent, 'session', { task: 'x', mode: 'session' })
+  await tick(); await tick()
+  assert.ok(handler, 'session-event subscription captured')
+  handler(progressAgent.session, {
+    type: 'assistant/message',
+    seq: 5,
+    data: { message: { content: [{ type: 'tool-call', name: 'read' }] } },
+  })
+  await tick()
+  const parsed = JSON.parse(manager.statusResult(job).text)
+  assert.equal(parsed.status, 'running')
+  assert.ok(parsed.stepCount >= 1)
+  assert.equal(parsed.lastTool, 'read')
+  assert.equal(parsed.lastStep, 'assistant/message')
+  assert.equal(typeof parsed.lastActivityAt, 'number')
+  assert.deepEqual(parsed.inbox, { nextStep: 1, nextTurn: 2 })
+  assert.equal(typeof parsed.elapsedMs, 'number')
+  progressAgent.status = 'idle'
+  resolveIdle()
+  await job.done
+  manager.dispose()
+})
+
 test('isolated mode rejects on_busy queue/steer outright', async () => {
   let activations = 0
   const svc = fakeSubagents({ result: okResult, dispose: async () => { activations += 1 } })

@@ -224,11 +224,11 @@ export interface CancelResult {
 }
 
 /** Best-effort immediate cancellation without waiting (for teardown paths). */
-export function tryCancelAgentSync(agent: DshAgent): boolean {
+export function tryCancelAgentSync(agent: DshAgent, options?: { keepInbox?: boolean }): boolean {
   const rec = agent as unknown as Record<string, unknown>
   try {
     if (typeof agent.cancel === 'function') {
-      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      agent.cancel({ kind: 'user' }, { keepInbox: options?.keepInbox ?? false })
       return true
     }
     for (const method of ['abort', 'interrupt', 'stop'] as const) {
@@ -249,13 +249,17 @@ export function tryCancelAgentSync(agent: DshAgent): boolean {
  * 'running'. Never fakes success: missing API => NO_ABORT_API, timeout =>
  * ABORT_TIMEOUT.
  */
-export async function cancelAgent(agent: DshAgent, timeoutMs = 8000): Promise<CancelResult> {
+export async function cancelAgent(
+  agent: DshAgent,
+  timeoutMs = 8000,
+  options?: { keepInbox?: boolean },
+): Promise<CancelResult> {
   if (agent.status !== 'running') return { ok: true }
   const rec = agent as unknown as Record<string, unknown>
   let invoked = false
   try {
     if (typeof agent.cancel === 'function') {
-      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      agent.cancel({ kind: 'user' }, { keepInbox: options?.keepInbox ?? false })
       invoked = true
     } else if (typeof rec.abort === 'function') {
       ;(rec.abort as () => void).call(agent)

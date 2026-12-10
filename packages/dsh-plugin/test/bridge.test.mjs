@@ -1138,7 +1138,7 @@ test('dsh_delegate_cancel aborts the real session Agent via agent.cancel', async
     assert.equal(JSON.parse(cancelled.content).status, 'cancelled')
     assert.equal(cancelCalls.length, 1)
     assert.equal(cancelCalls[0].cause.kind, 'user')
-    assert.equal(cancelCalls[0].options.keepInbox, true)
+    assert.equal(cancelCalls[0].options.keepInbox, false, 'cancel clears queued inbox by default (no ghost resume)')
     assert.equal(agent.status, 'idle')
     ext.close()
   } finally {
@@ -1275,6 +1275,74 @@ test('dsh_delegate isolated startActivation async cancel disposes the activation
     await sleep(150)
     assert.ok(disposed >= 1, 'activation must be disposed on cancel')
     ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 25. WS disconnect and bridge dispose really abort in-flight sync delegates
+//     (cancelDelegate), with keepInbox=false clearing queued messages.
+// ---------------------------------------------------------------------------
+function makeBlockingDelegateAgent(counter) {
+  let idleResolve
+  const idlePromise = new Promise((r) => { idleResolve = r })
+  const agent = {
+    id: 'sess-blocking',
+    status: 'idle',
+    session: { id: 'sess-blocking', seq: 1, header: { cwd: 'D:/blk' } },
+    followup() { agent.status = 'running' },
+    whenIdle: () => idlePromise,
+    cancel(cause, opts) {
+      counter.push([cause, opts])
+      agent.status = 'idle'
+      idleResolve()
+    },
+  }
+  return agent
+}
+
+test('WS disconnect triggers cancelDelegate for in-flight sync delegate (keepInbox=false)', async () => {
+  const cancelCalls = []
+  const agent = makeBlockingDelegateAgent(cancelCalls)
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-disc' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const pending = ext.sendReq('tools.call', { callId: 'sync1', name: 'dsh_delegate', args: { task: 'long sync' }, siteId: 'gemini', tabId: 42 })
+    pending.catch(() => undefined)
+    await sleep(120)
+    assert.equal(agent.status, 'running', 'delegate turn in flight')
+    ext.close()
+    await sleep(200)
+    assert.ok(cancelCalls.length >= 1, 'host agent cancel invoked on disconnect')
+    assert.deepEqual(cancelCalls[0][1], { keepInbox: false }, 'queued inbox cleared on abort')
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+test('bridge dispose triggers cancelDelegate for in-flight sync delegate', async () => {
+  const cancelCalls = []
+  const agent = makeBlockingDelegateAgent(cancelCalls)
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, { agent })
+  const { host, port, token } = await harness.service.gateway.start()
+  const url = 'ws://' + host + ':' + port
+  try {
+    const ext = await connectMockExtension(url, token, { clientId: 'client-dispose' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const pending = ext.sendReq('tools.call', { callId: 'sync2', name: 'dsh_delegate', args: { task: 'long sync' }, siteId: 'gemini', tabId: 42 })
+    pending.catch(() => undefined)
+    await sleep(120)
+    assert.equal(agent.status, 'running', 'delegate turn in flight')
+    await harness.cleanup()
+    await sleep(100)
+    assert.ok(cancelCalls.length >= 1, 'host agent cancel invoked on dispose')
+    assert.deepEqual(cancelCalls[0][1], { keepInbox: false })
   } finally {
     await harness.cleanup()
   }
