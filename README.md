@@ -9,11 +9,12 @@
 - **零侵入挂载**：以标准 `dsh.bundle`（`cordis.patch.yml`）方式通过 `link:` 挂载到 DSH Profile，无需修改 `deepseek-harness` 源码。
 - **方向 A（网页 AI → DSH 本体）**：
   - 直接桥接 DSH 原生 `ctx.tools`（文件读写、检索、会话历史、Skill、终端等），自动截断超长输出并落盘 `spill`。
-  - 内置 **`dsh_delegate`** 双模式委派：`mode: 'session'`（默认，在当前绑定会话内多轮连续修改）与 `mode: 'isolated'`（基于绑定会话 cwd/权限/skills 派生一次性干净子 Agent，零污染主会话）；两者均支持 `async: true` + `dsh_delegate_status` 轮询、`dsh_delegate_cancel` 取消，可并发多个 isolated 任务。
+  - 内置 **`dsh_delegate`** 双模式委派：`mode: 'session'`（默认，在当前绑定会话内多轮连续修改；会话正忙时可通过 `on_busy: 'steer' | 'queue' | 'reject'`（默认）直接插话当前运行轮次、排入下一轮自动接续或拒绝）与 `mode: 'isolated'`（基于绑定会话 cwd/权限/skills 派生一次性干净子 Agent，零污染主会话）；两者均支持 `async: true` + `dsh_delegate_status` 轮询（`wait_ms≤60000`，running 时返回 `elapsedMs` 与进度字段 `stepCount`/`lastTool`/`lastStep`/`inbox`）、`dsh_delegate_cancel` 取消（清未消费 inbox）。同轮多个 `isolated` 块真并行执行并按原序汇总（session 串行）；`dsh_delegate_cancel`、`dsh_delegate_status` 与 on_busy steer/queue 走非阻塞控制面旁路且必回执，中断时 Web 侧必收到终态 `INTERRUPTED` 回包。
   - **多会话显式绑定与防串台**：每个网页标签页独立维护 `targetSessionId`（默认自动跟随活跃 DSH 会话，可手动锁定到指定会话，按 origin+pathname 持久化）；`tools.list` 返回 `sessionInfo` 与 `availableSessions`，切换会话自动触发 `contextUpdate` 并刷新 cwd / AGENTS.md / skills；结果回填前校验页面未切换对话，杜绝跨会话串台。
   - 网页悬浮条支持实时红/绿连接灯、一键「注入工具」、`请求 / 只读 / 全权` 三档审批切换、会话绑定下拉（自动跟随 / 锁定指定会话）、自由拖拽与滚动日志抽屉。
 - **方向 B（DSH 本体 → 网页 AI）**：
   - 将网页端注册为外部 `SubagentProvider`（`web-ai` / `web_ai_subagent`），DSH 主模型可按任务级委派网页端完成架构评审或长上下文分析，避开高频 step 风控与系统提示词冲突。
+  - `web_ai_launch` 支持 `newTab` / `targetSessionId`：真新建返回 `status: 'opened'`，复用忙碌/异会话绑定标签页时返回 `warning`；TabPool 按会话归属隔离标签页（跨会话偷用以 `TAB_BOUND_TO_OTHER_SESSION:` 拒绝，无可用标签以 `TAB_BUSY:` fail-fast 拒绝）；`/api/status` 每标签透出 `clientId` / `boundSessionId` / `effectiveSessionId` / `pageStatus` / `leased` 及顶层 `waiters`。
 - **DSH 桌面端原生右侧栏面板**：
   - 在 DSH 右侧栏起始页注册 **Web AI 桥接** 卡片（快捷键 `Ctrl+Shift+W`），点击即可查看本地网关连接状态、活跃 DSH 会话（标题 + 工作区目录）与已打开标签页，并一键启动/聚焦 Gemini、ChatGPT、DeepSeek、Claude（直连本地控制接口，不消耗模型 token）。
 - **防冻结隔离浏览器**：
@@ -27,7 +28,7 @@ dsh-web-agent/
 │   ├── protocol/           # 本地 WS 帧协议、工具与标签页类型定义
 │   ├── dsh-plugin/         # DSH Host 插件（WS 网关、TabPool、ToolBridge、WebSubagentProvider、Launcher）与桌面端右侧栏 UI
 │   └── browser-extension/  # 极薄 MV3 扩展（Service Worker、站点适配器、悬浮条、紧凑提示词与工具解析器）
-├── DESIGN.md               # 架构设计与协议说明
+├── AGENTS.md               # 仓库结构、分层纪律与工程不变量说明
 └── pnpm-workspace.yaml
 ```
 
@@ -96,7 +97,7 @@ pnpm install
 ## 安全模型
 
 - **仅绑定本地回环**：网关仅监听 `127.0.0.1`，拒绝无 `Origin` 请求，仅放行扩展与 DSH 桌面端受信任来源（`chrome-extension://`、`moz-extension://`、`dsh-app://`、`http://127.0.0.1:*`、`http://localhost:*`）。
-- **一次性握手 + 会话续约**：每次启动/配对签发带 TTL 的一次性 `handshakeToken`；首次握手消费后换发 `sessionToken` 供重连使用；DSH 重启导致 `4001 Unauthorized` 时自动清理失效 token 并停止空转。
+- **一次性握手 + 会话续约**：每次启动/配对签发带 TTL 的一次性 `handshakeToken`；首次握手消费后换发 `sessionToken` 供重连使用；DSH 重启导致 `4001 Unauthorized` 时自动清理失效 session token 并退避重试重新配对。
 - **默认只读与双向防环**：`attachToolBridge` 默认只暴露只读工具，`dsh_delegate` 与写/终端工具均受 `allowTools` / `denyTools` 显式门控；`web_ai_subagent` 通过 `maxDepth` 防止递归委派死锁。
 
 ## 开发与测试
@@ -114,7 +115,7 @@ node --test \
   packages/browser-extension/test/*.test.mjs
 ```
 
-更多协议细节与架构演进见 [DESIGN.md](./DESIGN.md)。
+单测基线（2026-12-10）：dsh-plugin 98 项 + browser-extension 126 项 = 224 项全绿；另需确认全仓 0 循环依赖。架构与工程不变量见 [AGENTS.md](./AGENTS.md)。
 
 ## License
 

@@ -217,16 +217,17 @@ export function buildToolsSystemPrompt(
   const capabilityNotes: string[] = []
   if (hasDelegate) {
     capabilityNotes.push('- dsh_delegate：委派任务给 DSH 主模型执行。')
-    capabilityNotes.push('  · mode: "isolated"：派生一次性干净子代理（零污染主会话、支持多路并发 async: true）；若返回 ISOLATED_UNAVAILABLE 则改用 mode: "session"。')
+    capabilityNotes.push('  · mode: "isolated"：派生一次性干净子代理（零污染主会话、支持多路并发 async: true）；同轮多个 isolated 块真并行执行并按原序汇总（session 为串行）；若返回 ISOLATED_UNAVAILABLE 则改用 mode: "session"。')
     capabilityNotes.push('  · mode: "session"（默认）：共享绑定会话上下文、串行执行；会话正忙会立即返回 SESSION_BUSY:（请等待、先取消，或改用 mode: "isolated"）。')
     capabilityNotes.push('  · on_busy（仅 session 且会话正忙时）：默认 "reject" 返回 SESSION_BUSY；"steer" 直接插话到当前运行轮次纠偏；"queue" 排入下一轮自动接续（二者立即返回结构化结果，无独立 jobId）。')
     capabilityNotes.push('  · context：传 2–5 行增量简报（两次委派之间新增的决策、观察或文件改动），避免信息断层。')
     if (hasDelegateStatus) {
-      capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤300000) 轮询，返回 running / completed / failed / cancelled 及 elapsedMs。')
+      capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤60000) 轮询，running 时含 elapsedMs 与进度字段（stepCount / lastTool / lastStep / inbox），完成时返回 running / completed / failed / cancelled 及结果。')
     }
   }
   if (hasDelegateCancel) {
-    capabilityNotes.push('- dsh_delegate_cancel(job_id)：仅取消 async: true 任务；session 模式会真正中止底层 DSH 当前轮并等待空闲，isolated 会中止并销毁子代理（失败返回 CANCEL_FAILED / CANCEL_TIMEOUT）；同步调用无 jobId，需通过悬浮栏中断。')
+    capabilityNotes.push('- dsh_delegate_cancel(job_id)：仅取消 async: true 任务；session 模式会真正中止底层 DSH 当前轮并等待空闲、清空未消费 inbox（独立任务优先用 isolated，避免历史上下文串扰），isolated 会中止并销毁子代理（失败返回 CANCEL_FAILED / CANCEL_TIMEOUT）；同步调用无 jobId，需通过悬浮栏中断。')
+    capabilityNotes.push('  · 控制旁路：dsh_delegate_cancel、dsh_delegate_status 与 on_busy: "steer" | "queue" 不被在途调用阻塞，直发网关且必回执。')
   }
   if (capabilityNotes.length > 0) {
     lines.push('')

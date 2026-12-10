@@ -21,7 +21,7 @@ pnpm monorepo：DSH（DeepSeek Harness）与浏览器网页 AI 的双向桥接�
 - **结构化并发与有界资源**：超时/取消处处收敛（竞速+清理），jobs/lease/processedKeys/session token 均有界，取消永不假成功。
 - **端到端寻址**：网关 RPC 显式携带 `clientId` 路由到目标浏览器实例，pending 按 client 归属、断线即拒。
 - **Fail-Closed**：工具 deny 优先、技能 `modelInvocable=false` 双门禁滤除、子代理结果只转发可见文本（reasoning 永不外发）。
-- **超时阶梯**：`dsh_delegate_status` wait ≤300s < ToolRunner call 360s < background RPC 420s，外层必须大于内层。
+- **超时阶梯**：`dsh_delegate_status` wait ≤60s < ToolRunner call 360s < background RPC 420s，外层必须大于内层。
 
 ## 硬性禁令
 
