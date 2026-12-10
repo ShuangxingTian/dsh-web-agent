@@ -26,6 +26,8 @@ export interface TabInfo {
   readonly status: TabStatus
   readonly capabilities: SiteCapabilities
   readonly updatedAt: number
+  /** Owning extension client id (set by the gateway-side TabPool; absent on register params). */
+  readonly clientId?: string
 }
 
 export type ProtocolErrorCode =

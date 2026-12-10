@@ -199,3 +199,36 @@ test('registerSubagentProvider registers through the facade service and unregist
   assert.equal(typeof noop, 'function')
   noop()
 })
+
+test('gateway runner waits for abort_turn convergence before releasing the lease (#8)', async () => {
+  const order = []
+  const requests = []
+  const gateway = {
+    request(method, params, opts) {
+      requests.push({ method, opts })
+      if (method === 'web.run_turn') {
+        return new Promise((_, reject) => {
+          opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
+      }
+      if (method === 'web.abort_turn') {
+        return new Promise((resolve) => setTimeout(() => { order.push('abort_settled'); resolve({ ok: true }) }, 30))
+      }
+      return Promise.resolve({ ok: true })
+    },
+  }
+  const tabs = {
+    async acquire() {
+      return { tab: { tabId: 7 }, clientId: 'client-1', leaseId: 1, release() { order.push('lease_released') } }
+    },
+  }
+  const runner = createGatewayWebTurnRunner({ gateway, tabs })
+  const ac = new AbortController()
+  const pending = runner.runWebTurn({ runId: 'r8', siteId: 'gemini', prompt: 'hi' }, ac.signal)
+  await new Promise((r) => setImmediate(r))
+  ac.abort(new Error('user abort'))
+  await assert.rejects(pending, /aborted/)
+  assert.deepEqual(order, ['abort_settled', 'lease_released'])
+  assert.equal(requests.find((r) => r.method === 'web.run_turn').opts.clientId, 'client-1')
+  assert.equal(requests.find((r) => r.method === 'web.abort_turn').opts.clientId, 'client-1')
+})

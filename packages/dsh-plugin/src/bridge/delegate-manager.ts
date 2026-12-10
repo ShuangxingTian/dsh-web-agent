@@ -109,6 +109,7 @@ async function executeIsolatedDelegation(
   rawContext: string,
   signal: AbortSignal,
   exclude: readonly string[] | undefined,
+  disposeTimeoutMs = 5_000,
 ): Promise<{ text: string; isError: boolean }> {
   const promptText = buildDelegationPrompt(rawTask, rawContext).join('\n')
   const started = await startIsolatedRun(subagentsFacadeFromService(subagents), {
@@ -123,7 +124,10 @@ async function executeIsolatedDelegation(
   }
   const run = started.run
   try {
-    const res = await run.result
+    // Race the child result against the caller's signal: a host provider
+    // that ignores the signal must not wedge the job (and its dispose)
+    // forever when the delegation is cancelled.
+    const res = await waitWithSignal(run.result, signal)
     const text = extractVisibleAssistantText(res.output ?? [])
     const ok = res.stopReason === 'completed'
     if (!text) {
@@ -138,7 +142,13 @@ async function executeIsolatedDelegation(
   } catch (err) {
     return { text: 'ISOLATED_DELEGATE_FAILED: ' + (err instanceof Error ? err.message : String(err)), isError: true }
   } finally {
-    await run.dispose().catch(() => undefined)
+    // Always initiate dispose, but bound the wait: a hung dispose must not
+    // keep the job (and its cancel caller) waiting forever.
+    const disposePromise = run.dispose().catch(() => undefined)
+    await Promise.race([
+      disposePromise,
+      new Promise<void>((resolve) => setTimeout(resolve, disposeTimeoutMs)),
+    ])
   }
 }
 
@@ -147,7 +157,7 @@ export async function executeMainAgentDelegation(
   subagents: DshSubagentRunner | undefined,
   args: Record<string, unknown> | undefined,
   signal: AbortSignal,
-  options: { readonly isolatedProviderExclude?: readonly string[] } = {},
+  options: { readonly isolatedProviderExclude?: readonly string[]; readonly isolatedDisposeTimeoutMs?: number } = {},
 ): Promise<{ text: string; isError: boolean }> {
   const rawTask = typeof args?.task === 'string' ? args.task.trim() : ''
   if (!rawTask) {
@@ -156,7 +166,7 @@ export async function executeMainAgentDelegation(
   const rawContext = typeof args?.context === 'string' ? args.context.trim() : ''
   const mode = args?.mode === 'isolated' ? 'isolated' : 'session'
   if (mode === 'isolated') {
-    return await executeIsolatedDelegation(agent, subagents, rawTask, rawContext, signal, options.isolatedProviderExclude)
+    return await executeIsolatedDelegation(agent, subagents, rawTask, rawContext, signal, options.isolatedProviderExclude, options.isolatedDisposeTimeoutMs)
   }
   if (!canFollowup(agent) || !canAwaitIdle(agent)) {
     return {
@@ -230,10 +240,40 @@ export interface DelegateManagerOptions {
   readonly subagents?: DshSubagentRunner
   readonly getSubagents?: () => DshSubagentRunner | undefined
   readonly isolatedProviderExclude?: readonly string[]
+  /** How long finished jobs are retained for status polling (default 10 min). */
+  readonly finishedJobTtlMs?: number
+  /** Hard cap on retained finished jobs (default 100). */
+  readonly maxFinishedJobs?: number
+  /** Max wait for an isolated job to settle after abort before CANCEL_TIMEOUT (default 6s). */
+  readonly cancelTimeoutMs?: number
+  /** Max wait for a child run's dispose() during isolated cleanup (default 5s). */
+  readonly isolatedDisposeTimeoutMs?: number
 }
 
 export function createDelegateManager(options: DelegateManagerOptions = {}) {
   const delegateJobs = new Map<string, DelegateJob>()
+  const finishedJobTtlMs = options.finishedJobTtlMs ?? 600_000
+  const maxFinishedJobs = Math.max(1, options.maxFinishedJobs ?? 100)
+  const cancelTimeoutMs = options.cancelTimeoutMs ?? 6_000
+
+  /** Drop finished jobs past their grace TTL / beyond the retention cap, releasing agent refs and result text. Running jobs are never pruned. */
+  const pruneFinishedJobs = (): void => {
+    const now = Date.now()
+    const finished: DelegateJob[] = []
+    for (const job of delegateJobs.values()) {
+      if (job.status === 'running') continue
+      if (job.finishedAt !== undefined && now - job.finishedAt > finishedJobTtlMs) {
+        delegateJobs.delete(job.id)
+      } else {
+        finished.push(job)
+      }
+    }
+    finished.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0))
+    while (finished.length > maxFinishedJobs) {
+      const oldest = finished.shift()!
+      delegateJobs.delete(oldest.id)
+    }
+  }
   const createDelegateJob = (agent: DshAgent, mode: 'session' | 'isolated'): DelegateJob => {
     let finish = (): void => {}
     const done = new Promise<void>((resolve) => {
@@ -258,6 +298,7 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
   const finishDelegateJob = (job: DelegateJob): void => {
     job.finishedAt = Date.now()
     job.finish()
+    pruneFinishedJobs()
   }
 
   const runDelegateJob = async (
@@ -268,6 +309,7 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
     try {
       const delegated = await executeMainAgentDelegation(agent, options.subagents ?? options.getSubagents?.(), args, job.controller.signal, {
         isolatedProviderExclude: options.isolatedProviderExclude,
+        isolatedDisposeTimeoutMs: options.isolatedDisposeTimeoutMs,
       })
       job.text = delegated.text
       job.isError = delegated.isError
@@ -293,10 +335,26 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
     if (job.mode === 'isolated') {
       job.cancelRequested = true
       job.controller.abort(new Error('Cancelled by web AI'))
+      // Convergence: success only once the job actually settled (its result
+      // race rejects on abort and dispose runs in the finally). Never fake it.
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        job.done,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, cancelTimeoutMs)
+        }),
+      ])
+      if (timer) clearTimeout(timer)
+      if (job.status === 'running') {
+        return { ok: false, message: 'CANCEL_TIMEOUT: isolated delegate still running after abort' }
+      }
       return { ok: true }
     }
     // session mode: abort the real host Agent turn/tool loop
     const result = await abortSessionAgent(job.agent)
+    // The job may have reached a terminal state naturally during the await;
+    // never overwrite a finished job's status/cancel flag.
+    if (job.status !== 'running') return { ok: true }
     if (!result.ok) {
       job.cancelRequested = false
       return result
@@ -309,10 +367,17 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
 
   const waitForJob = async (job: DelegateJob, waitMs: number): Promise<void> => {
     if (job.status !== 'running' || waitMs <= 0) return
-    await Promise.race([
-      job.done,
-      new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
-    ])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        job.done,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   const delegateStatusResult = (job: DelegateJob): { text: string; isError: boolean } => {
@@ -330,6 +395,7 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
 
   return {
     startJob(agent: DshAgent, mode: 'session' | 'isolated', args: Record<string, unknown> | undefined): DelegateJob {
+      pruneFinishedJobs()
       const job = createDelegateJob(agent, mode)
       void runDelegateJob(job, agent, args)
       return job

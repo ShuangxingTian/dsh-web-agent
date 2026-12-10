@@ -158,12 +158,18 @@ export function createGatewayWebTurnRunner(options: GatewayWebTurnRunnerOptions)
     async runWebTurn(params, signal) {
       const lease = await tabs.acquire(params.siteId, signal)
       const timeoutMs = params.timeoutMs ?? options.defaultTimeoutMs ?? 180_000
+      let abortSettled: Promise<void> | null = null
       const onAbort = () => {
         const abortPayload: WebAbortTurnParams = {
           runId: params.runId,
           tabId: lease.tab.tabId,
         }
-        void gateway.request('web.abort_turn', abortPayload).catch(() => undefined)
+        abortSettled = gateway
+          .request('web.abort_turn', abortPayload, { clientId: lease.clientId, timeoutMs: 5_000 })
+          .then(
+            () => undefined,
+            () => undefined,
+          )
       }
       signal.addEventListener('abort', onAbort, { once: true })
 
@@ -171,10 +177,15 @@ export function createGatewayWebTurnRunner(options: GatewayWebTurnRunnerOptions)
         return await gateway.request<WebRunTurnParams, WebRunTurnResult>(
           'web.run_turn',
           { ...params, tabId: lease.tab.tabId, timeoutMs },
-          { timeoutMs: timeoutMs + 10_000, signal },
+          { clientId: lease.clientId, timeoutMs: timeoutMs + 10_000, signal },
         )
       } finally {
         signal.removeEventListener('abort', onAbort)
+        // Abort convergence: the run_turn request rejects locally as soon as
+        // the signal fires, but the page may still be stopping. Wait for the
+        // abort_turn RPC to settle (bounded by its 5s timeout) before
+        // releasing the lease, so no new turn reuses a still-stopping tab.
+        if (abortSettled) await abortSettled
         lease.release()
       }
     },

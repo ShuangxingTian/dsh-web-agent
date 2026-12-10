@@ -255,6 +255,10 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     // the profile's extension index when an instance is already alive.
     if (gateway.connectedClients.length > 0) {
       try {
+        // Route to the client that owns a tab for this site when known, so
+        // multi-client setups never send tab operations to the wrong browser.
+        const siteTab = tabs.list().find((t) => t.siteId === site)
+        const routeClientId = siteTab?.clientId ?? gateway.connectedClients[0]
         // Force a NEW tab (and pre-bind a DSH session) instead of reusing.
         if (args.newTab === true) {
           await gateway.request<
@@ -268,7 +272,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
               newTab: true,
               ...(args.targetSessionId ? { targetSessionId: args.targetSessionId } : {}),
             },
-            { timeoutMs: 10_000 },
+            { clientId: routeClientId, timeoutMs: 10_000 },
           )
           return {
             status: 'reused',
@@ -287,13 +291,13 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
           await gateway.request<{ tabId: number }, { ok: boolean }>(
             'tab.focus',
             { tabId: existingTab.tabId },
-            { timeoutMs: 10_000 },
+            { clientId: existingTab.clientId ?? routeClientId, timeoutMs: 10_000 },
           )
         } else {
           await gateway.request<{ siteId: SiteId; url?: string; active: boolean }, { tabId: number }>(
             'tab.open',
             { siteId: site, url: args.targetUrl, active: true },
-            { timeoutMs: 10_000 },
+            { clientId: routeClientId, timeoutMs: 10_000 },
           )
         }
         return {

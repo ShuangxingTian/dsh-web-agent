@@ -2,6 +2,10 @@ import type { SiteId, TabInfo, TabStatus } from '@dsh-web-agent/protocol'
 
 export interface TabLease {
   readonly tab: TabInfo
+  /** Owning extension client id; pass to gateway.request for exact routing. */
+  readonly clientId: string
+  /** Unique per-lease token; stale timers/releases never free a newer lease. */
+  readonly leaseId: number
   release(): void
 }
 
@@ -28,8 +32,7 @@ function keyOf(clientId: string, tabId: number): string {
 }
 
 function toTabInfo(stored: StoredTab): TabInfo {
-  const { clientId: _clientId, ...tab } = stored
-  return tab
+  return { ...stored }
 }
 
 /**
@@ -43,11 +46,13 @@ function toTabInfo(stored: StoredTab): TabInfo {
  */
 export class TabPool {
   private readonly tabs = new Map<string, StoredTab>()
-  private readonly lockedTabs = new Set<string>()
+  /** key -> lease token of the current holder. */
+  private readonly lockedTabs = new Map<string, number>()
   private readonly waiters: Waiter[] = []
   private readonly lockedSite = new Map<string, SiteId>()
   private readonly maxPerSite: number
   private readonly leaseTimeoutMs: number
+  private leaseSeq = 0
 
   constructor(options: TabPoolOptions = {}) {
     this.maxPerSite = Math.max(1, options.maxConcurrentPerSite ?? 1)
@@ -172,7 +177,8 @@ export class TabPool {
   }
 
   private createLease(key: string, tab: StoredTab): TabLease {
-    this.lockedTabs.add(key)
+    const leaseId = ++this.leaseSeq
+    this.lockedTabs.set(key, leaseId)
     this.lockedSite.set(key, tab.siteId)
 
     let released = false
@@ -181,6 +187,10 @@ export class TabPool {
       if (released) return
       released = true
       if (timer) clearTimeout(timer)
+      // Token guard: unregister/clear may have deleted this lease and a
+      // newer lease may now hold the same key. A stale timer or a late
+      // release() from the previous holder must never free the new lease.
+      if (this.lockedTabs.get(key) !== leaseId) return
       this.lockedTabs.delete(key)
       this.lockedSite.delete(key)
       this.dispatchWaiters()
@@ -193,6 +203,8 @@ export class TabPool {
 
     return {
       tab: toTabInfo(tab),
+      clientId: tab.clientId,
+      leaseId,
       release: releaseInternal,
     }
   }

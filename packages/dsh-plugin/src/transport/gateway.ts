@@ -19,6 +19,8 @@ export interface GatewayOptions {
   readonly port?: number
   readonly allowedOrigins?: readonly string[]
   readonly requestTimeoutMs?: number
+  /** Lifetime of an issued session token (sliding on each successful reconnect; default 24h). */
+  readonly sessionTtlMs?: number
 }
 
 export type RpcHandler<TParams = unknown, TResult = unknown> = (
@@ -32,9 +34,15 @@ export type EventListener<TPayload = unknown> = (
 ) => void
 
 interface PendingRequest {
+  readonly clientId: string
   readonly resolve: (value: unknown) => void
   readonly reject: (err: Error) => void
   readonly timer: NodeJS.Timeout
+}
+
+interface IssuedSession {
+  readonly token: string
+  expiresAt: number
 }
 
 interface ClientSession {
@@ -63,7 +71,8 @@ export class LocalWsGateway {
   /** Outstanding one-time pairing tokens -> expiry epoch ms. Several may be valid until consumed. */
   private readonly handshakeTokens = new Map<string, number>()
   /** Issued session tokens retained across disconnects so a known client may reconnect without the pairing token. */
-  private readonly issuedSessions = new Map<string, string>()
+  private readonly issuedSessions = new Map<string, IssuedSession>()
+  private readonly sessionTtlMs: number
   private readonly disconnectListeners = new Set<(clientId: string) => void>()
   private readonly clients = new Map<string, ClientSession>()
   private readonly handlers = new Map<string, RpcHandler>()
@@ -75,6 +84,24 @@ export class LocalWsGateway {
     this.requestedPort = options.port ?? 0
     this.allowedOrigins = options.allowedOrigins
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+    this.sessionTtlMs = Math.max(1, options.sessionTtlMs ?? 24 * 60 * 60 * 1000)
+  }
+
+  private pruneIssuedSessions(): void {
+    const now = Date.now()
+    for (const [clientId, session] of this.issuedSessions) {
+      if (session.expiresAt <= now) this.issuedSessions.delete(clientId)
+    }
+  }
+
+  /** Reject every in-flight RPC owned by one client (socket gone: answers can never arrive). */
+  private rejectPendingForClient(clientId: string, message: string): void {
+    for (const [id, entry] of this.pending) {
+      if (entry.clientId !== clientId) continue
+      clearTimeout(entry.timer)
+      this.pending.delete(id)
+      entry.reject(new Error(message))
+    }
   }
 
   get token(): string {
@@ -267,6 +294,17 @@ export class LocalWsGateway {
   }
 
   async stop(): Promise<void> {
+    // Settle an in-flight start() first: its server fields are assigned only
+    // after the listen await, so tearing down before that would leak a
+    // zombie server that binds after stop() has resolved.
+    const starting = this.startPromise
+    if (starting) {
+      try {
+        await starting
+      } catch {
+        // startup failed; nothing to tear down for it
+      }
+    }
     this.startPromise = null
     for (const [id, req] of this.pending) {
       clearTimeout(req.timer)
@@ -344,6 +382,7 @@ export class LocalWsGateway {
       }
 
       this.pending.set(id, {
+        clientId: client.clientId,
         resolve: (value) => {
           cleanupAbort()
           resolve(value as TResult)
@@ -436,12 +475,14 @@ export class LocalWsGateway {
         if (params.sessionToken) {
           // Reconnect path: a known client presents its previously issued
           // session token instead of the one-time pairing token.
+          this.pruneIssuedSessions()
           const issued = this.issuedSessions.get(clientId)
-          if (!issued || issued !== params.sessionToken) {
+          if (!issued || issued.token !== params.sessionToken) {
             rejectHandshake('Invalid or expired sessionToken for clientId')
             return
           }
-          sessionToken = issued
+          issued.expiresAt = Date.now() + this.sessionTtlMs
+          sessionToken = issued.token
         } else if (params.token) {
           // First pairing: accept any outstanding unused, unexpired token, then consume it.
           this.pruneHandshakeTokens()
@@ -452,15 +493,21 @@ export class LocalWsGateway {
           }
           this.handshakeTokens.delete(params.token)
           sessionToken = randomBytes(24).toString('base64url')
-          this.issuedSessions.set(clientId, sessionToken)
+          this.pruneIssuedSessions()
+          this.issuedSessions.set(clientId, {
+            token: sessionToken,
+            expiresAt: Date.now() + this.sessionTtlMs,
+          })
         } else {
           rejectHandshake('Handshake requires token or sessionToken')
           return
         }
 
-        // Replace any prior socket for this client (stale reconnect).
+        // Replace any prior socket for this client (stale reconnect). RPCs
+        // still in flight to the old socket can never be answered there.
         const previous = this.clients.get(clientId)
         if (previous && previous.socket !== socket) {
+          this.rejectPendingForClient(clientId, 'Client reconnected; request superseded')
           try {
             previous.socket.close(4000, 'Replaced by reconnect')
           } catch {
@@ -493,6 +540,7 @@ export class LocalWsGateway {
       if (this.clients.get(authenticatedClient.clientId)?.socket !== socket) return
       this.clients.delete(authenticatedClient.clientId)
       const clientId = authenticatedClient.clientId
+      this.rejectPendingForClient(clientId, 'Client disconnected') 
       for (const listener of this.disconnectListeners) {
         try {
           listener(clientId)
