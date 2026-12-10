@@ -253,6 +253,10 @@ export interface WebRunTurnResult {
   readonly text: string
   readonly stopReason: 'completed' | 'aborted' | 'error' | 'timeout'
   readonly diagnostic?: string
+  /** Owning extension client id of the leased tab (filled gateway-side). */
+  readonly clientId?: string
+  /** DSH session the leased tab was bound to, or null when unbound. */
+  readonly boundSessionId?: string | null
 }
 
 export interface WebAbortTurnParams {

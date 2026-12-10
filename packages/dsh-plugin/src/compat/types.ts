@@ -298,6 +298,10 @@ export interface DshSubagentResult {
   readonly output: readonly DshContentBlock[]
   readonly diagnostic?: string
   readonly stopReason: 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal'
+  /** Direction-B landing metadata (webpage turns only). */
+  readonly tabId?: number
+  readonly clientId?: string
+  readonly boundSessionId?: string | null
 }
 
 export interface DshSubagentRun {

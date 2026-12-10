@@ -225,10 +225,64 @@ test('gateway runner waits for abort_turn convergence before releasing the lease
   const runner = createGatewayWebTurnRunner({ gateway, tabs })
   const ac = new AbortController()
   const pending = runner.runWebTurn({ runId: 'r8', siteId: 'gemini', prompt: 'hi' }, ac.signal)
+  void pending
   await new Promise((r) => setImmediate(r))
   ac.abort(new Error('user abort'))
   await assert.rejects(pending, /aborted/)
   assert.deepEqual(order, ['abort_settled', 'lease_released'])
   assert.equal(requests.find((r) => r.method === 'web.run_turn').opts.clientId, 'client-1')
   assert.equal(requests.find((r) => r.method === 'web.abort_turn').opts.clientId, 'client-1')
+})
+
+test('provider fail-fast precheck throws TAB_BUSY / TAB_BOUND_TO_OTHER_SESSION before running (#2)', async () => {
+  const runner = makeRunner(async () => okResult('x'))
+  const busyTabs = { inspectAvailability: () => ({ ok: false, boundToOther: false, idleCount: 0, leasedCount: 1, waiters: 2, totalTabs: 1 }) }
+  const busyProvider = createWebAiSubagentProvider(runner, { tabs: busyTabs })
+  await assert.rejects(
+    () => busyProvider.start({ cwd: 'D:/p', prompt: [{ type: 'text', text: 'q' }], signal: makeSignal(), parent: { id: 'sess-1' } }),
+    /TAB_BUSY:.*leased=1.*waiters=2/,
+  )
+  const boundTabs = { inspectAvailability: () => ({ ok: false, boundToOther: true, idleCount: 1, leasedCount: 0, waiters: 0, totalTabs: 1 }) }
+  const boundProvider = createWebAiSubagentProvider(runner, { tabs: boundTabs })
+  await assert.rejects(
+    () => boundProvider.start({ cwd: 'D:/p', prompt: [{ type: 'text', text: 'q' }], signal: makeSignal(), parent: { id: 'sess-2' } }),
+    /TAB_BOUND_TO_OTHER_SESSION:/,
+  )
+  assert.equal(runner.calls.length, 0, 'runner never invoked when precheck fails')
+})
+
+test('provider result carries tab landing metadata (tabId/clientId/boundSessionId) (#2)', async () => {
+  const runner = makeRunner(async () => ({ ...okResult('done'), clientId: 'c1', boundSessionId: 'sess-9' }))
+  const provider = createWebAiSubagentProvider(runner)
+  const run = await provider.start({ cwd: 'D:/p', prompt: [{ type: 'text', text: 'q' }], signal: makeSignal(), parent: { id: 'sess-9' } })
+  const res = await run.result
+  assert.equal(res.tabId, 42)
+  assert.equal(res.clientId, 'c1')
+  assert.equal(res.boundSessionId, 'sess-9')
+  assert.equal(runner.calls[0].boundSessionId, 'sess-9', 'parent session forwarded to runner')
+})
+
+test('gateway runner leases with session isolation and strips boundSessionId from wire params (#2)', async () => {
+  const acquireArgs = []
+  const sent = []
+  const gateway = {
+    request(method, params, opts) {
+      sent.push({ method, params, opts })
+      return Promise.resolve({ ...okResult('turn'), tabId: 5 })
+    },
+  }
+  const tabs = {
+    async acquire(siteId, signal, opts) {
+      acquireArgs.push({ siteId, opts })
+      return { tab: { tabId: 5 }, clientId: 'cX', leaseId: 1, release() {} }
+    },
+    getBoundSessionId: () => 'sess-1',
+  }
+  const runner = createGatewayWebTurnRunner({ gateway, tabs })
+  const res = await runner.runWebTurn({ runId: 'r9', siteId: 'gemini', prompt: 'hi', boundSessionId: 'sess-1' }, makeSignal())
+  assert.deepEqual(acquireArgs[0].opts, { sessionId: 'sess-1', failFast: true })
+  assert.equal(res.clientId, 'cX')
+  assert.equal(res.boundSessionId, 'sess-1')
+  assert.equal(sent[0].params.boundSessionId, undefined, 'boundSessionId stays gateway-side')
+  assert.equal(sent[0].opts.clientId, 'cX')
 })

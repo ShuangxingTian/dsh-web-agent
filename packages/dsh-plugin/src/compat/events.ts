@@ -77,10 +77,13 @@ export function flattenBlocks(blocks: readonly DshContentBlock[]): string {
  * win when present; otherwise other non-reasoning blocks are flattened;
  * reasoning-only output yields '' (never leaked downstream).
  */
+/** Internal, non-user-visible block types that must never be projected as answer text. */
+const INTERNAL_BLOCK_TYPES = new Set(['reasoning', 'thinking', 'tool-call', 'tool_use', 'tool-result', 'tool_result'])
+
 export function extractVisibleAssistantText(blocks: readonly DshContentBlock[]): string {
   const textBlocks = blocks.filter((b) => b.type === 'text' && typeof b.text === 'string')
   if (textBlocks.length > 0) return flattenBlocks(textBlocks).trim()
-  const visible = blocks.filter((b) => b.type !== 'reasoning' && b.type !== 'thinking')
+  const visible = blocks.filter((b) => !INTERNAL_BLOCK_TYPES.has(b.type) && typeof b.text === 'string')
   if (visible.length === 0) return ''
   return flattenBlocks(visible).trim()
 }

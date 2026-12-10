@@ -142,7 +142,6 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     leaseTimeoutMs: config.leaseTimeoutMs,
   })
   // Last DSH session each browser tab bound to (by numeric tabId).
-  const boundSessionByTab = new Map<number, string>()
 
   // All DSH service access goes through compat/ (ctx[name] ?? ctx.get(name)).
   const toolsService = resolveService<DshToolsService>(ctx, 'tools')
@@ -195,8 +194,8 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         getAgent: () => resolveAgentFromContext(ctx),
         listAgents: () => listRootAgents(ctx),
         getAgentById: (sessionId) => resolveAgentFromContext(ctx, sessionId),
-        onSessionBound: (_clientId, tabId, sessionId) => {
-          boundSessionByTab.set(tabId, sessionId)
+        onSessionBound: (clientId, tabId, sessionId) => {
+          tabs.setTabBoundSession(clientId, tabId, sessionId)
         },
         sessionTitle: resolveService<DshSessionTitleService>(ctx, 'sessionTitle'),
         subagents: subagentsRaw,
@@ -215,6 +214,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
     defaultTimeoutMs: config.defaultTurnTimeoutMs,
   })
   const subagentProvider = createWebAiSubagentProvider(webTurnRunner, {
+    tabs,
     providerName: config.subagentProviderName ?? 'web-ai',
     defaultSite: config.defaultSite ?? 'gemini',
     newChatPerRun: config.newChatPerRun ?? false,
@@ -223,17 +223,26 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
 
   const getBridgeStatus = () => {
     const addr = gateway.address
+    const defaultSessionId = resolveAgentFromContext(ctx)?.id ?? ''
     return {
       gatewayUrl: addr ? `ws://${addr.host}:${addr.port}` : '',
       connectedClients: gateway.connectedClients,
-      defaultSessionId: resolveAgentFromContext(ctx)?.id ?? '',
-      tabs: tabs.list().map((t) => ({
-        tabId: t.tabId,
-        siteId: t.siteId,
-        url: t.url,
-        status: t.status,
-        boundSessionId: boundSessionByTab.get(t.tabId) ?? resolveAgentFromContext(ctx)?.id ?? '',
-      })),
+      defaultSessionId,
+      tabs: tabs.list().map((t) => {
+        const boundSessionId = t.clientId ? (tabs.getBoundSessionId(t.clientId, t.tabId) ?? null) : null
+        return {
+          tabId: t.tabId,
+          siteId: t.siteId,
+          url: t.url,
+          status: t.status,
+          clientId: t.clientId ?? null,
+          boundSessionId,
+          effectiveSessionId: boundSessionId ?? defaultSessionId,
+          pageStatus: t.status,
+          leased: t.clientId ? tabs.isLocked(t.clientId, t.tabId) : false,
+        }
+      }),
+      waiters: tabs.getWaiterSummary(),
       sessions: summarizeSessions(ctx),
     }
   }
@@ -261,7 +270,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         const routeClientId = siteTab?.clientId ?? gateway.connectedClients[0]
         // Force a NEW tab (and pre-bind a DSH session) instead of reusing.
         if (args.newTab === true) {
-          await gateway.request<
+          const opened = await gateway.request<
             { siteId: SiteId; targetUrl?: string; newTab: true; targetSessionId?: string },
             { ok: boolean; tabId?: number }
           >(
@@ -274,8 +283,11 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
             },
             { clientId: routeClientId, timeoutMs: 10_000 },
           )
+          if (args.targetSessionId && opened.tabId !== undefined) {
+            tabs.setTabBoundSession(routeClientId, opened.tabId, args.targetSessionId)
+          }
           return {
-            status: 'reused',
+            status: 'opened',
             site,
             gatewayUrl,
             handshakeUrl: '',
@@ -288,20 +300,41 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
           ? tabs.list().find((t) => t.siteId === site)
           : undefined
         if (existingTab) {
+          const existingClientId = existingTab.clientId ?? routeClientId
           await gateway.request<{ tabId: number }, { ok: boolean }>(
             'tab.focus',
             { tabId: existingTab.tabId },
-            { clientId: existingTab.clientId ?? routeClientId, timeoutMs: 10_000 },
+            { clientId: existingClientId, timeoutMs: 10_000 },
           )
-        } else {
-          await gateway.request<{ siteId: SiteId; url?: string; active: boolean }, { tabId: number }>(
-            'tab.open',
-            { siteId: site, url: args.targetUrl, active: true },
-            { clientId: routeClientId, timeoutMs: 10_000 },
-          )
+          const existingBound = tabs.getBoundSessionId(existingClientId, existingTab.tabId)
+          if (args.targetSessionId) {
+            tabs.setTabBoundSession(existingClientId, existingTab.tabId, args.targetSessionId)
+          }
+          const warning =
+            existingTab.status === 'busy'
+              ? 'reused tab is busy (page status: busy); a delegation may wait, fail fast (TAB_BUSY), or be steered/queued'
+              : existingBound && args.targetSessionId && existingBound !== args.targetSessionId
+                ? 'reused tab was bound to a different session; binding updated to targetSessionId'
+                : undefined
+          return {
+            status: 'reused',
+            site,
+            gatewayUrl,
+            handshakeUrl: '',
+            extensionDir,
+            ...(warning ? { warning } : {}),
+          }
+        }
+        const openedTab = await gateway.request<{ siteId: SiteId; url?: string; active: boolean }, { tabId: number }>(
+          'tab.open',
+          { siteId: site, url: args.targetUrl, active: true },
+          { clientId: routeClientId, timeoutMs: 10_000 },
+        )
+        if (args.targetSessionId && openedTab.tabId !== undefined) {
+          tabs.setTabBoundSession(routeClientId, openedTab.tabId, args.targetSessionId)
         }
         return {
-          status: 'reused',
+          status: 'opened',
           site,
           gatewayUrl,
           handshakeUrl: '',
@@ -336,7 +369,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
       executablePath: config.browserExecutablePath,
     })
     return {
-      status: 'launched',
+      status: 'opened',
       site,
       gatewayUrl,
       handshakeUrl,
@@ -393,6 +426,14 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
             type: 'string',
             description: 'Optional path to the unpacked browser-extension directory.',
           },
+          newTab: {
+            type: 'boolean',
+            description: 'Force opening a NEW tab (status "opened") instead of reusing an existing one; optionally pre-bound via targetSessionId.',
+          },
+          targetSessionId: {
+            type: 'string',
+            description: 'Optional DSH session id to bind the opened/reused tab to.',
+          },
         },
       },
       output: {
@@ -404,6 +445,7 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
             gatewayUrl: { type: 'string' },
             handshakeUrl: { type: 'string' },
             extensionDir: { type: 'string' },
+            warning: { type: 'string' },
           },
           required: ['status', 'site', 'gatewayUrl', 'handshakeUrl', 'extensionDir'],
         },
@@ -416,6 +458,8 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
           site?: SiteId
           targetUrl?: string
           extensionDir?: string
+          newTab?: boolean
+          targetSessionId?: string
         }
         return await performLaunch(args)
       },

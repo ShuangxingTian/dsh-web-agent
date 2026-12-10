@@ -179,14 +179,20 @@ test('extractVisibleAssistantText (#1): text wins, reasoning never leaks', () =>
   )
   assert.equal(extractVisibleAssistantText([{ type: 'reasoning', text: 'only thinking' }]), '')
   assert.equal(extractVisibleAssistantText([{ type: 'thinking', text: 'legacy thinking' }]), '')
-  // No text blocks: other non-reasoning blocks still surface (flattened).
+  // Internal tool blocks never surface as text (defect 7): cancelled runs
+  // whose output is only tool-call/tool-result blocks yield ''.
   assert.equal(
     extractVisibleAssistantText([
       { type: 'reasoning', text: 'hidden' },
       { type: 'tool-call', name: 'x' },
     ]),
-    JSON.stringify({ type: 'tool-call', name: 'x' }),
+    '',
   )
+  assert.equal(extractVisibleAssistantText([{ type: 'tool_use', text: 'call json' }]), '')
+  assert.equal(extractVisibleAssistantText([{ type: 'tool_result', text: 'result json' }]), '')
+  assert.equal(extractVisibleAssistantText([{ type: 'tool-result', text: 'result json' }]), '')
+  // Other visible text-bearing blocks still surface via the fallback.
+  assert.equal(extractVisibleAssistantText([{ type: 'custom-text', text: 'shown' }]), 'shown')
   assert.equal(extractVisibleAssistantText([]), '')
 })
 

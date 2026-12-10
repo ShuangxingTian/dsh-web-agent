@@ -15,7 +15,7 @@ import type {
 } from '@dsh-web-agent/protocol'
 import type { LocalWsGateway } from '../transport/gateway.js'
 import type { TabPool } from '../transport/tab-pool.js'
-import { delegationDepthOf } from '../compat/agent.js'
+import { delegationDepthOf, sessionIdOf } from '../compat/agent.js'
 import type {
   DshContentBlock,
   DshSubagentProvider,
@@ -25,7 +25,7 @@ import type {
 /** Runs one webpage turn (used by the provider; gateway-backed in prod). */
 export interface WebTurnRunner {
   runWebTurn(
-    params: Omit<WebRunTurnParams, 'tabId'>,
+    params: Omit<WebRunTurnParams, 'tabId'> & { readonly boundSessionId?: string | null },
     signal: AbortSignal,
   ): Promise<WebRunTurnResult>
 }
@@ -34,6 +34,8 @@ export interface WebSubagentOptions {
   readonly providerName?: string
   readonly defaultSite?: SiteId
   readonly newChatPerRun?: boolean
+  /** Tab pool used for synchronous fail-fast availability prechecks in start(). */
+  readonly tabs?: Pick<TabPool, 'inspectAvailability'>
 }
 
 function promptBlocksToText(blocks: readonly DshContentBlock[]): string {
@@ -89,6 +91,23 @@ export function createWebAiSubagentProvider(
 
       const runId = `web-ai-${randomUUID()}`
       const siteId: SiteId = request.agentPreset || defaultSite
+      const parentSessionId = request.parent ? sessionIdOf(request.parent) : undefined
+      // Fail-fast precheck: never publish a run that cannot lease a tab.
+      // Without this, start() would succeed and then hang silently in the
+      // tab queue (or worse, steal a tab bound to another session).
+      if (options.tabs) {
+        const availability = options.tabs.inspectAvailability(siteId, parentSessionId)
+        if (!availability.ok) {
+          if (availability.boundToOther) {
+            throw new Error(
+              `TAB_BOUND_TO_OTHER_SESSION: all idle "${siteId}" tabs are bound to other sessions; call web_ai_launch(newTab: true) to open a dedicated tab`,
+            )
+          }
+          throw new Error(
+            `TAB_BUSY: no idle "${siteId}" tab available (leased=${availability.leasedCount}, idle=${availability.idleCount}, waiters=${availability.waiters})`,
+          )
+        }
+      }
       const prompt = promptBlocksToText(request.prompt)
       const runController = new AbortController()
 
@@ -106,6 +125,7 @@ export function createWebAiSubagentProvider(
             siteId,
             prompt,
             newChat: options.newChatPerRun ?? false,
+            boundSessionId: parentSessionId ?? null,
           },
           runController.signal,
         )
@@ -114,6 +134,9 @@ export function createWebAiSubagentProvider(
             output: res.text ? [{ type: 'text', text: res.text }] : [],
             stopReason: mapStopReason(res.stopReason),
             diagnostic: res.diagnostic,
+            tabId: res.tabId,
+            clientId: res.clientId,
+            boundSessionId: res.boundSessionId ?? null,
           }),
           (err): DshSubagentResult => ({
             output: [],
@@ -156,7 +179,11 @@ export function createGatewayWebTurnRunner(options: GatewayWebTurnRunnerOptions)
   const { gateway, tabs } = options
   return {
     async runWebTurn(params, signal) {
-      const lease = await tabs.acquire(params.siteId, signal)
+      const { boundSessionId, ...wireParams } = params
+      const lease = await tabs.acquire(params.siteId, signal, {
+        sessionId: boundSessionId ?? undefined,
+        failFast: true,
+      })
       const timeoutMs = params.timeoutMs ?? options.defaultTimeoutMs ?? 180_000
       let abortSettled: Promise<void> | null = null
       const onAbort = () => {
@@ -174,11 +201,17 @@ export function createGatewayWebTurnRunner(options: GatewayWebTurnRunnerOptions)
       signal.addEventListener('abort', onAbort, { once: true })
 
       try {
-        return await gateway.request<WebRunTurnParams, WebRunTurnResult>(
+        const turn = await gateway.request<WebRunTurnParams, WebRunTurnResult>(
           'web.run_turn',
-          { ...params, tabId: lease.tab.tabId, timeoutMs },
+          { ...wireParams, tabId: lease.tab.tabId, timeoutMs },
           { clientId: lease.clientId, timeoutMs: timeoutMs + 10_000, signal },
         )
+        return {
+          ...turn,
+          clientId: lease.clientId,
+          boundSessionId:
+            tabs.getBoundSessionId?.(lease.clientId, lease.tab.tabId) ?? boundSessionId ?? null,
+        }
       } finally {
         signal.removeEventListener('abort', onAbort)
         // Abort convergence: the run_turn request rejects locally as soon as
