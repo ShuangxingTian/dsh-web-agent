@@ -15,6 +15,7 @@ import type {
 } from '@dsh-web-agent/protocol'
 import type { LocalWsGateway } from '../transport/gateway.js'
 import type { TabPool } from '../transport/tab-pool.js'
+import { delegationDepthOf } from '../compat/agent.js'
 import type {
   DshContentBlock,
   DshSubagentProvider,
@@ -74,10 +75,13 @@ export function createWebAiSubagentProvider(
         throw new Error('Web AI subagent start aborted before publication')
       }
 
-      // Reject exhausted delegation budgets up front. Without this, a
-      // DSH -> web page -> DSH loop can recurse until every tab lease is taken
-      // and the whole bridge deadlocks.
-      if (request.maxDepth !== undefined && request.maxDepth <= 0) {
+      // Enforce the absolute depth cap the way the host does for local
+      // children: computed child depth (parent depth + 1) must not exceed
+      // maxDepth. The host manager does not apply this on the external path,
+      // so the provider must. Without it, a DSH -> web page -> DSH loop can
+      // recurse until every tab lease is taken and the bridge deadlocks.
+      const parentDepth = request.parent ? delegationDepthOf(request.parent) : 0
+      if (request.maxDepth !== undefined && parentDepth + 1 > request.maxDepth) {
         throw new Error(
           'NO_DEPTH_BUDGET: delegation maxDepth exhausted; refusing to start web-ai subagent',
         )

@@ -19,7 +19,7 @@ import {
 import {
   assistantMessageBlocks,
   assistantStreamText,
-  flattenBlocks,
+  extractVisibleAssistantText,
   isAssistantEvent,
   subscribeSessionEvents,
 } from '../compat/events.js'
@@ -124,7 +124,7 @@ async function executeIsolatedDelegation(
   const run = started.run
   try {
     const res = await run.result
-    const text = flattenBlocks(res.output ?? []).trim()
+    const text = extractVisibleAssistantText(res.output ?? [])
     const ok = res.stopReason === 'completed'
     if (!text) {
       return {
@@ -213,16 +213,9 @@ export async function executeMainAgentDelegation(
       for (const ev of snapshot) foldEvent(ev)
     }
 
-    const visibleBlocks =
-      lastAssistantBlocks !== undefined
-        ? lastAssistantBlocks.filter((b) => b.type !== 'reasoning' && b.type !== 'thinking')
-        : undefined
-    const finalText =
-      visibleBlocks && visibleBlocks.length > 0
-        ? flattenBlocks(visibleBlocks).trim()
-        : lastAssistantBlocks !== undefined
-          ? flattenBlocks(lastAssistantBlocks).trim()
-          : streamedFallback.join('').trim()
+    const blockText =
+      lastAssistantBlocks !== undefined ? extractVisibleAssistantText(lastAssistantBlocks) : ''
+    const finalText = (blockText || streamedFallback.join('')).trim()
 
     if (!finalText) {
       return { text: 'DSH main agent finished without producing assistant text.', isError: false }

@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  assistantStreamText,
   cancelAgent,
+  delegationDepthOf,
   detectPresentationMode,
   executeTools,
+  extractVisibleAssistantText,
+  getSkillDefinition,
   inspectHostCapabilities,
+  isModelInvocableSkill,
+  isRootAgent,
   listSkills,
   listToolDefinitions,
   registerTool,
@@ -156,4 +162,121 @@ test('inspectHostCapabilities reports service/method presence', () => {
   assert.equal(caps.subagents.start, false)
   assert.equal(caps.tools.execute, true)
   assert.equal(caps.agents.roots, true)
+})
+
+test('extractVisibleAssistantText (#1): text wins, reasoning never leaks', () => {
+  assert.equal(
+    extractVisibleAssistantText([
+      { type: 'reasoning', text: 'secret thinking' },
+      { type: 'text', text: 'visible answer' },
+    ]),
+    'visible answer',
+  )
+  assert.equal(extractVisibleAssistantText([{ type: 'reasoning', text: 'only thinking' }]), '')
+  assert.equal(extractVisibleAssistantText([{ type: 'thinking', text: 'legacy thinking' }]), '')
+  // No text blocks: other non-reasoning blocks still surface (flattened).
+  assert.equal(
+    extractVisibleAssistantText([
+      { type: 'reasoning', text: 'hidden' },
+      { type: 'tool-call', name: 'x' },
+    ]),
+    JSON.stringify({ type: 'tool-call', name: 'x' }),
+  )
+  assert.equal(extractVisibleAssistantText([]), '')
+})
+
+test('assistantStreamText (#17): rc.5 records plus legacy flat chunks', () => {
+  const event = (stream) => ({ type: 'assistant/attempt', data: { stream } })
+  assert.equal(
+    assistantStreamText(event([
+      { type: 'text-chunks', texts: ['hel', 'lo'] },
+      { type: 'reasoning-chunks', texts: ['hidden'] },
+      { type: 'chunk', chunk: { type: 'text-delta', text: ' world' } },
+      { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'secret' } },
+      { type: 'tool-call-chunks', args: ['{}'] },
+    ])),
+    'hello world',
+  )
+  // Legacy flat chunks still tolerated; legacy reasoning excluded.
+  assert.equal(
+    assistantStreamText(event([
+      { type: 'text', text: 'old ' },
+      { type: 'reasoning', text: 'hidden' },
+      { type: 'text', delta: 'shape' },
+    ])),
+    'old shape',
+  )
+  assert.equal(assistantStreamText({ type: 'assistant/attempt' }), '')
+})
+
+test('isRootAgent (#2): rc.5 header fields first, legacy probes as fallback', () => {
+  const root = { id: 'r', session: { header: { cwd: 'D:/p' } } }
+  const childByOrigin = { id: 'c1', session: { header: { origin: 'subagent' } } }
+  const childByDepth = { id: 'c2', session: { header: { delegationDepth: 2 } } }
+  const legacyChild = { id: 'c3', parentId: 'r', session: { header: { cwd: 'D:/p' } } }
+  assert.equal(isRootAgent(root), true)
+  assert.equal(isRootAgent(childByOrigin), false)
+  assert.equal(isRootAgent(childByDepth), false)
+  assert.equal(isRootAgent(legacyChild), false)
+})
+
+test('delegationDepthOf (#2/#3): max of header and runtime depths, invalid counts as 0', () => {
+  assert.equal(delegationDepthOf({ id: 'a' }), 0)
+  assert.equal(delegationDepthOf({ id: 'a', session: { header: { delegationDepth: 2 } } }), 2)
+  assert.equal(delegationDepthOf({ id: 'a', options: { subagentDepth: 3 }, session: { header: { delegationDepth: 1 } } }), 3)
+  assert.equal(delegationDepthOf({ id: 'a', session: { header: { delegationDepth: -1 } } }), 0)
+})
+
+test('skill model-invocation gate (#4): list and get both fail closed on disable-model-invocation', async () => {
+  const skills = [
+    { name: 'open', description: 'd', invocation: { modelInvocable: true, userInvocable: true } },
+    { name: 'user-only', description: 'd', invocation: { modelInvocable: false, userInvocable: true } },
+    { name: 'legacy', description: 'd' },
+  ]
+  const service = {
+    list: async () => skills,
+    get: async (name) => {
+      const found = skills.find((s) => s.name === name)
+      return found ? { ...found, content: 'body:' + name } : undefined
+    },
+  }
+  assert.deepEqual((await listSkills(service)).map((s) => s.name), ['open', 'legacy'])
+  assert.equal((await getSkillDefinition(service, 'open'))?.content, 'body:open')
+  assert.equal(await getSkillDefinition(service, 'user-only'), undefined)
+  assert.equal(isModelInvocableSkill({ name: 'x', description: 'd', invocation: { modelInvocable: false } }), false)
+})
+
+test('startIsolatedRun (#3): passes maxDepth = parentDepth + 1 on both APIs', async () => {
+  let spec = null
+  const activationService = {
+    getProvider: (name) => (name === 'spawn' ? { name: 'spawn', inheritsParentContext: false } : undefined),
+    startActivation: async (s) => {
+      spec = s
+      return { childId: 'c', name: 'c', result: Promise.resolve({ output: [], stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const agent = { id: 'a', session: { header: { delegationDepth: 1 } } }
+  const started = await startIsolatedRun(subagentsFacadeFromService(activationService), {
+    agent,
+    promptText: 'p',
+    signal: new AbortController().signal,
+  })
+  assert.equal(started.ok, true)
+  assert.equal(spec.maxDepth, 2)
+
+  let legacyReq = null
+  const legacyService = {
+    getProvider: (name) => (name === 'spawn' ? { name: 'spawn', inheritsParentContext: false } : undefined),
+    start: async (name, req) => {
+      legacyReq = req
+      return { id: 'c2', result: Promise.resolve({ output: [], stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const started2 = await startIsolatedRun(subagentsFacadeFromService(legacyService), {
+    agent: { id: 'a' },
+    promptText: 'p',
+    signal: new AbortController().signal,
+  })
+  assert.equal(started2.ok, true)
+  assert.equal(legacyReq.maxDepth, 1)
 })

@@ -8,6 +8,7 @@ import type {
   DshSubagentRunnerProvider,
   DshSubagentRunnerRun,
 } from './types.js'
+import { delegationDepthOf } from './agent.js'
 import { resolveService } from './services.js'
 
 export interface SubagentsFacade {
@@ -115,6 +116,8 @@ export interface IsolatedStartOptions {
   readonly signal: AbortSignal
   readonly exclude?: readonly string[]
   readonly label?: string
+  /** Absolute depth cap; defaults to parentDepth + 1 (one delegation level). */
+  readonly maxDepth?: number
 }
 
 export interface IsolatedStartResult {
@@ -143,6 +146,7 @@ export async function startIsolatedRun(
     }
   }
   const label = options.label ?? 'web-ai isolated'
+  const maxDepth = options.maxDepth ?? delegationDepthOf(options.agent) + 1
   try {
     if (typeof service.startActivation === 'function') {
       const spec: DshSubagentActivationSpec = {
@@ -152,6 +156,7 @@ export async function startIsolatedRun(
         parent: options.agent,
         signal: options.signal,
         delivery: 'caller',
+        maxDepth,
       }
       const activation = await service.startActivation(spec)
       return {
@@ -171,6 +176,7 @@ export async function startIsolatedRun(
         prompt: [{ type: 'text', text: options.promptText }],
         signal: options.signal,
         label,
+        maxDepth,
       })
       return { ok: true, run }
     }

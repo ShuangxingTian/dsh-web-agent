@@ -67,6 +67,27 @@ test('provider rejects exhausted maxDepth and pre-aborted signals before calling
   assert.equal(runner.calls.length, 0)
 })
 
+test('provider enforces absolute depth cap from parent depth (#3)', async () => {
+  const runner = makeRunner(async () => okResult('x'))
+  const provider = createWebAiSubagentProvider(runner)
+  const parentAt = (depth) => ({ id: 'parent', session: { header: { delegationDepth: depth } } })
+  // parent depth 2 + cap 2 -> child depth 3 exceeds cap: refuse before runner.
+  await assert.rejects(
+    () => provider.start({ cwd: 'D:/p', prompt: [{ type: 'text', text: 'q' }], signal: makeSignal(), maxDepth: 2, parent: parentAt(2) }),
+    /NO_DEPTH_BUDGET/,
+  )
+  assert.equal(runner.calls.length, 0)
+  // parent depth 1 + cap 2 -> child depth 2 allowed.
+  const run = await provider.start({ cwd: 'D:/p', prompt: [{ type: 'text', text: 'q' }], signal: makeSignal(), maxDepth: 2, parent: parentAt(1) })
+  assert.equal(runner.calls.length, 1)
+  await run.dispose()
+  // No parent supplied: depth counts as 0 (existing maxDepth<=0 guard still fires).
+  await assert.rejects(
+    () => provider.start({ cwd: 'D:/p', prompt: [{ type: 'text', text: 'q' }], signal: makeSignal(), maxDepth: 0 }),
+    /NO_DEPTH_BUDGET/,
+  )
+})
+
 test('provider forwards parent abort and dispose aborts the pending run', async () => {
   const hanging = () => new Promise((resolve) => {
     // resolved externally below via signal capture

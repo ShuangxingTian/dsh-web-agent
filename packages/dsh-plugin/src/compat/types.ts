@@ -16,12 +16,24 @@ export interface DshToolDefinition {
   readonly parameters: Record<string, unknown>
 }
 
+/** One rc.5 assistant-stream record (dsh-llm AssistantStreamRecord), plus legacy flat chunks. */
+export interface DshStreamRecordLike {
+  readonly type?: string
+  /** rc.5 text-chunks payload. */
+  readonly texts?: readonly string[]
+  /** rc.5 chunk wrapper: { type: 'text-delta' | 'reasoning-delta', text }. */
+  readonly chunk?: { readonly type?: string; readonly text?: string }
+  /** Legacy flat-chunk fields (pre-rc.5 hosts). */
+  readonly text?: string
+  readonly delta?: string
+}
+
 export interface DshSessionEventLike {
   readonly seq?: number
   readonly type: string
   readonly data?: {
     readonly message?: { readonly content?: readonly DshContentBlock[] }
-    readonly stream?: readonly { readonly type?: string; readonly text?: string; readonly delta?: string }[]
+    readonly stream?: readonly DshStreamRecordLike[]
   }
 }
 
@@ -32,9 +44,20 @@ export interface DshAgent {
   readonly session?: {
     readonly id?: string
     readonly seq?: number
-    readonly header?: { readonly cwd?: string; readonly createdAt?: number }
+    readonly header?: {
+      readonly cwd?: string
+      readonly createdAt?: number
+      /** rc.5 SessionHeader.origin: only value 'subagent' marks a delegated child session. */
+      readonly origin?: string
+      /** rc.5 SessionHeader.delegationDepth: absent/0 for top-level, parent+1 for children. */
+      readonly delegationDepth?: number
+      readonly parentSession?: string
+      readonly agentPreset?: string
+    }
     snapshotEvents?(): readonly DshSessionEventLike[]
   }
+  /** rc.5 AgentOptions augmentation stamped by dsh-subagent (child depth). */
+  readonly options?: { readonly subagentDepth?: number }
   readonly ctx?: {
     on?(event: string, listener: (...args: unknown[]) => void): () => void
   }
@@ -182,12 +205,20 @@ export interface DshSkillResourceBase {
   readonly description?: string
 }
 
+/** Host skill invocation policy (dsh-skill SkillInvocationPolicy). */
+export interface DshSkillInvocation {
+  readonly modelInvocable?: boolean
+  readonly userInvocable?: boolean
+}
+
 /** Invocation-neutral skill summary from `ctx.skills.list()`. */
 export interface DshSkillSummary {
   readonly name: string
   readonly description: string
   readonly whenToUse?: string
   readonly resourceBase?: DshSkillResourceBase
+  /** rc.5: required on host summaries; optional here for older-host tolerance. */
+  readonly invocation?: DshSkillInvocation
 }
 
 /** Full skill definition from `ctx.skills.get()`. */
@@ -243,7 +274,10 @@ export interface DshSubagentStartRequest {
   readonly label?: string
   readonly prompt: readonly DshContentBlock[]
   readonly signal: AbortSignal
+  /** Absolute delegation-depth cap (host semantics: computed child depth must be <= this). */
   readonly maxDepth?: number
+  /** Spawning agent, passed through untouched by the host manager on the external path. */
+  readonly parent?: DshAgent
 }
 
 export interface DshSubagentResult {

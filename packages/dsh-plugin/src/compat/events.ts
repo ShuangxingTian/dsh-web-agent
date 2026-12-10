@@ -34,17 +34,31 @@ export function assistantMessageBlocks(
   return Array.isArray(blocks) && blocks.length > 0 ? blocks : undefined
 }
 
-/** Extract assistant stream text, excluding reasoning/thinking chunks. */
+/**
+ * Extract assistant stream text, excluding reasoning/thinking chunks.
+ * Mirrors host `joinAssistantStreamText` (rc.5): `text-chunks` records join
+ * their `texts[]`, `chunk` records contribute only `text-delta` payloads.
+ * Legacy flat `{ type, text | delta }` chunks from older hosts are tolerated.
+ */
 export function assistantStreamText(event: DshSessionEventLike): string {
   const stream = event.data?.stream
   if (!Array.isArray(stream)) return ''
   const parts: string[] = []
-  for (const chunk of stream) {
-    if (typeof chunk?.text === 'string' && chunk.type !== 'reasoning' && chunk.type !== 'thinking') {
-      parts.push(chunk.text)
-    } else if (typeof chunk?.delta === 'string' && chunk.type !== 'reasoning' && chunk.type !== 'thinking') {
-      parts.push(chunk.delta)
+  for (const record of stream) {
+    if (record.type === 'text-chunks') {
+      if (Array.isArray(record.texts)) parts.push(record.texts.join(''))
+      continue
     }
+    if (record.type === 'chunk') {
+      if (record.chunk?.type === 'text-delta' && typeof record.chunk.text === 'string') {
+        parts.push(record.chunk.text)
+      }
+      continue
+    }
+    // Legacy flat chunks (pre-rc.5).
+    if (record.type === 'reasoning' || record.type === 'thinking' || record.type === 'reasoning-chunks') continue
+    if (typeof record.text === 'string') parts.push(record.text)
+    else if (typeof record.delta === 'string') parts.push(record.delta)
   }
   return parts.join('')
 }
@@ -56,6 +70,17 @@ export function flattenBlocks(blocks: readonly DshContentBlock[]): string {
     .join('\n')
 }
 
-// ---------------------------------------------------------------------------
-// Tools service
-// ---------------------------------------------------------------------------
+/**
+ * Unified visible-text extraction for assistant content blocks (the single
+ * projection used by both session and isolated delegation paths):
+ * reasoning/thinking blocks are strictly excluded; `type === 'text'` blocks
+ * win when present; otherwise other non-reasoning blocks are flattened;
+ * reasoning-only output yields '' (never leaked downstream).
+ */
+export function extractVisibleAssistantText(blocks: readonly DshContentBlock[]): string {
+  const textBlocks = blocks.filter((b) => b.type === 'text' && typeof b.text === 'string')
+  if (textBlocks.length > 0) return flattenBlocks(textBlocks).trim()
+  const visible = blocks.filter((b) => b.type !== 'reasoning' && b.type !== 'thinking')
+  if (visible.length === 0) return ''
+  return flattenBlocks(visible).trim()
+}

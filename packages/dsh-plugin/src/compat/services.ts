@@ -139,13 +139,25 @@ export function registerTool(
 // Auxiliary services (skills / session title / sandbox / approval / prompt)
 // ---------------------------------------------------------------------------
 
+/**
+ * Whether a skill may be exposed to a model (the external web AI here).
+ * Mirrors host semantics: an explicit `invocation.modelInvocable === false`
+ * (`disable-model-invocation`) is fail-closed out at both list and get time;
+ * a missing `invocation` field follows the host registry's own default
+ * ({ modelInvocable: true }) so older hosts keep working.
+ */
+export function isModelInvocableSkill(skill: DshSkillSummary): boolean {
+  if (!skill.invocation) return true
+  return skill.invocation.modelInvocable === true
+}
+
 export async function listSkills(
   service: DshSkillsService | undefined,
   options?: DshSkillLookupOptions,
 ): Promise<readonly DshSkillSummary[]> {
   if (!service || typeof service.list !== 'function') return []
   try {
-    return await service.list(options)
+    return (await service.list(options)).filter(isModelInvocableSkill)
   } catch {
     return []
   }
@@ -157,7 +169,9 @@ export async function getSkillDefinition(
   options?: DshSkillLookupOptions,
 ): Promise<DshSkillDefinition | undefined> {
   if (!service || typeof service.get !== 'function') return undefined
-  return service.get(name, options)
+  const definition = await service.get(name, options)
+  if (definition && !isModelInvocableSkill(definition)) return undefined
+  return definition
 }
 
 export function titleOfSession(

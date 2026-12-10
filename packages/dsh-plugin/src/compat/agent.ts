@@ -38,10 +38,34 @@ export function snapshotEvents(agent: DshAgent): readonly DshSessionEventLike[] 
   }
 }
 
-function isRootAgent(agent: DshAgent): boolean {
-  const record = agent as unknown as Record<string, unknown>
-  if (record.parentId !== undefined && record.parentId !== null) return false
-  if (record.isRoot === false) return false
+/**
+ * Delegation depth of an agent, mirroring host `delegationDepthOf` (rc.5
+ * dsh-subagent depth.ts): max(header.delegationDepth, options.subagentDepth),
+ * absent/invalid values count as 0.
+ */
+export function delegationDepthOf(agent: DshAgent): number {
+  const headerDepth = agent.session?.header?.delegationDepth
+  const runtimeDepth = agent.options?.subagentDepth
+  const valid = (value: unknown): number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
+  return Math.max(valid(headerDepth), valid(runtimeDepth))
+}
+
+/**
+ * Root (top-level, bindable) agent判定. Primary rc.5 rule: the session header
+ * must not be a delegated child (`origin === 'subagent'` or
+ * `delegationDepth > 0`). Legacy `parentId` / `isRoot` probe fields remain
+ * as fallback for older hosts that predate header fields.
+ */
+export function isRootAgent(agent: DshAgent): boolean {
+  const header = agent.session?.header
+  if (header?.origin === 'subagent') return false
+  if ((header?.delegationDepth ?? 0) > 0) return false
+  if (header?.origin === undefined && header?.delegationDepth === undefined) {
+    const record = agent as unknown as Record<string, unknown>
+    if (record.parentId !== undefined && record.parentId !== null) return false
+    if (record.isRoot === false) return false
+  }
   return true
 }
 
