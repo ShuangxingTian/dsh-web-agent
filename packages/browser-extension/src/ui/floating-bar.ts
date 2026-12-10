@@ -60,13 +60,12 @@ import {
   type LogEntry,
 } from './floating-bar-state.js'
 
-export type { BarStatusLevel, FloatingBarTheme }
-export interface PendingItem {
+interface PendingItem {
   readonly name: string
   readonly purpose?: string
 }
 
-export interface FloatingBarCallbacks {
+interface FloatingBarCallbacks {
   onCyclePermissionMode: (mode: PermissionMode) => void
   onGroupsChanged: (groups: Record<ToolGroup, boolean>) => void
   onBindSession: (sessionId: string) => void
@@ -81,7 +80,7 @@ export interface FloatingBarCallbacks {
   onDismissPending: () => void
 }
 
-export interface FloatingBarHandle {
+interface FloatingBarHandle {
   /** Update the current status text and append a log line. Never touches the connection dot. */
   setStatus(text: string, level?: BarStatusLevel, recordLog?: boolean): void
   /** Append a log line without changing the main status. */

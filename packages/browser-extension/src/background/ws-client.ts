@@ -28,23 +28,23 @@ export interface GatewayConfigStore {
 }
 
 /** Minimal structural WebSocket surface used by the client. */
-export interface WebSocketLike {
+interface WebSocketLike {
   readonly readyState: number
   send(data: string): void
   close(code?: number, reason?: string): void
   addEventListener(type: string, listener: (event: never) => void): void
 }
 
-export type WebSocketCtor = new (url: string) => WebSocketLike
+type WebSocketCtor = new (url: string) => WebSocketLike
 
-export type TimerHandle = unknown
+type TimerHandle = unknown
 
-export type WsIncomingRequestHandler = (
+type WsIncomingRequestHandler = (
   method: string,
   params: unknown,
 ) => Promise<unknown> | unknown
 
-export interface WsClientOptions {
+interface WsClientOptions {
   readonly store: GatewayConfigStore
   readonly clientId: string | (() => Promise<string>)
   readonly webSocketCtor?: WebSocketCtor
@@ -117,7 +117,7 @@ export class WsClient {
     this.webSocketCtor =
       options.webSocketCtor ??
       ((globalThis as unknown as { WebSocket: WebSocketCtor }).WebSocket)
-    this.extensionVersion = options.extensionVersion ?? '0.1.0'
+    this.extensionVersion = options.extensionVersion ?? '0.2.0'
     this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000

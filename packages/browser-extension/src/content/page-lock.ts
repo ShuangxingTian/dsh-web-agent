@@ -8,9 +8,9 @@
  * generation still matches, so a stale owner can never free a newer lock.
  */
 
-export type PageLockOwner = 'tool-batch' | 'web-turn'
+type PageLockOwner = 'tool-batch' | 'web-turn'
 
-export type PageLockState = 'idle' | PageLockOwner
+type PageLockState = 'idle' | PageLockOwner
 
 /**
  * Status to report on (re-)registration: locked page is genuinely busy;

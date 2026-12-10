@@ -9,9 +9,9 @@ import type { ToolAttachment, ToolCallResult } from '@dsh-web-agent/protocol'
 import { sessionCwd } from '../compat/agent.js'
 import type { DshAgent } from '../compat/types.js'
 
-export const MAX_ATTACH_BYTES = 10 * 1024 * 1024
+const MAX_ATTACH_BYTES = 10 * 1024 * 1024
 
-export const ATTACH_MIME_BY_EXT: Record<string, string> = {
+const ATTACH_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',

@@ -24,10 +24,10 @@ import { mergeReplyTexts, shouldDeferReply, splitFlushable } from './pending-rep
 import { groupBlockReason, shouldAutoApprove, type PermissionMode, type ToolGroup } from './tool-policy.js'
 import type { PageLock } from './page-lock.js'
 
-export type ToolRunnerStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
+type ToolRunnerStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
 
 /** Structural subset of SiteAdapter the runner needs (DOM-free fakeable). */
-export interface ToolRunnerAdapter {
+interface ToolRunnerAdapter {
   readonly id: SiteId
   fillPrompt(text: string): Promise<void>
   submit(): Promise<void>
@@ -44,7 +44,7 @@ export interface ToolRunnerRpc {
 }
 
 /** Floating-bar surface the runner reports through. */
-export interface ToolRunnerUi {
+interface ToolRunnerUi {
   getPermissionMode(): PermissionMode
   getEnabledGroups(): Record<ToolGroup, boolean>
   setStatus(text: string, level?: ToolRunnerStatusLevel, recordLog?: boolean): void
@@ -56,7 +56,7 @@ export interface ToolRunnerUi {
   hidePendingApproval(): void
 }
 
-export interface ToolRunnerDeps {
+interface ToolRunnerDeps {
   readonly adapter: ToolRunnerAdapter
   readonly rpc: ToolRunnerRpc
   readonly ui: ToolRunnerUi

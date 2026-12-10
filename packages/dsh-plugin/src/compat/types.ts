@@ -322,6 +322,3 @@ export interface DshSubagentProvider {
   start(request: DshSubagentStartRequest): Promise<DshSubagentRun>
 }
 
-export interface DshSubagentsService {
-  registerProvider(provider: DshSubagentProvider): () => void
-}

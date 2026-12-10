@@ -15,7 +15,7 @@ import {
 
 export const POS_KEY = 'dsh-web-agent-bar-pos'
 export const THEME_KEY = 'floatingBarTheme'
-export const LOGS_KEY_PREFIX = 'dsh-web-agent:logs:'
+const LOGS_KEY_PREFIX = 'dsh-web-agent:logs:'
 export const PERMISSION_KEY = 'permissionMode'
 export const GROUPS_KEY = 'toolGroups'
 export const OLD_AUTO_KEY = 'autoApprove'

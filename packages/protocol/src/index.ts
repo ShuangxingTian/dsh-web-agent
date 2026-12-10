@@ -101,7 +101,7 @@ export interface HandshakeResult {
   readonly heartbeatIntervalMs: number
 }
 
-export const PROTOCOL_VERSION = '0.1.0'
+export const PROTOCOL_VERSION = '0.2.0'
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
 
 // --- Tab Management ---

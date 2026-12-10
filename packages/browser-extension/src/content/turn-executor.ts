@@ -9,10 +9,10 @@ import type { TabStatus, WebRunTurnParams, WebRunTurnResult } from '@dsh-web-age
 import type { LatestResponseSnapshot } from '../adapters/types.js'
 import { PageLock } from './page-lock.js'
 
-export type TurnExecutorStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
+type TurnExecutorStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
 
 /** Structural subset of SiteAdapter the executor needs (DOM-free fakeable). */
-export interface TurnExecutorAdapter {
+interface TurnExecutorAdapter {
   fillPrompt(text: string): Promise<void>
   submit(): Promise<void>
   stop(): Promise<void>
@@ -22,7 +22,7 @@ export interface TurnExecutorAdapter {
   readonly capabilities: { readonly newChat: boolean }
 }
 
-export interface TurnExecutorDeps {
+interface TurnExecutorDeps {
   readonly adapter: TurnExecutorAdapter
   readonly reportState: (status: TabStatus, reason?: string) => void
   readonly setStatus: (text: string, level?: TurnExecutorStatusLevel, recordLog?: boolean) => void

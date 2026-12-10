@@ -10,9 +10,9 @@
 import type { WebAbortTurnParams, WebRunTurnParams, WebRunTurnResult } from '@dsh-web-agent/protocol'
 import { MSG, type BgToContentMessage } from '../shared/messages.js'
 
-export type SendToTabFn = (tabId: number, message: BgToContentMessage) => Promise<unknown>
+type SendToTabFn = (tabId: number, message: BgToContentMessage) => Promise<unknown>
 
-export interface TurnRouterDeps {
+interface TurnRouterDeps {
   readonly sendToTab: SendToTabFn
   /** Poked every 20s while a turn is pending (keeps the SW alive). */
   readonly keepalive?: () => void

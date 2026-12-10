@@ -6,16 +6,10 @@
  */
 
 import type {
-  TabInfo,
-  TabStateEvent,
-  ToolAbortParams,
-  ToolCallParams,
   ToolCallResult,
-  ToolsListParams,
   ToolsListResult,
   WebAbortTurnParams,
   WebRunTurnParams,
-  WebRunTurnResult,
 } from '@dsh-web-agent/protocol'
 
 export const MSG = {
@@ -35,8 +29,6 @@ export const MSG = {
   WebTurnDone: 'content:web.turn_done',
 } as const
 
-export type MsgType = (typeof MSG)[keyof typeof MSG]
-
 /** Response to MSG.TabRegister (tab registration acknowledgement). */
 export interface TabRegisterResponse {
   readonly ok: boolean
@@ -53,21 +45,7 @@ export type ToolsCallResponse =
   | { readonly ok: true; readonly result: ToolCallResult }
   | { readonly ok: false; readonly error: string }
 
-export type ToolsAbortResponse =
-  | { readonly ok: true; readonly result?: { readonly aborted: boolean; readonly error?: string } }
-  | { readonly ok: false; readonly error: string }
-
 export type ReconnectResponse = { readonly ok: boolean; readonly error?: string }
-
-/** Every message a content script may send to the background worker. */
-export type ContentToBgMessage =
-  | { readonly type: typeof MSG.TabRegister; readonly payload: Omit<TabInfo, 'tabId' | 'updatedAt'> }
-  | { readonly type: typeof MSG.TabState; readonly payload: Omit<TabStateEvent, 'tabId'> }
-  | { readonly type: typeof MSG.ToolsList; readonly payload: Omit<ToolsListParams, 'tabId'> }
-  | { readonly type: typeof MSG.ToolsCall; readonly payload: Omit<ToolCallParams, 'tabId'> }
-  | { readonly type: typeof MSG.ToolsAbort; readonly payload: ToolAbortParams }
-  | { readonly type: typeof MSG.Reconnect }
-  | { readonly type: typeof MSG.WebTurnDone; readonly payload: { readonly runId: string; readonly result: WebRunTurnResult } }
 
 /** Every message the background worker may send to a content script. */
 export type BgToContentMessage =

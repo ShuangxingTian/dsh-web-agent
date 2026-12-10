@@ -20,43 +20,7 @@ export interface SubagentsFacade {
 }
 
 export function getSubagents(ctx: unknown): SubagentsFacade {
-  const service = resolveService<DshSubagentRunner>(ctx, 'subagents')
-  const facade: SubagentsFacade = {
-    service,
-    hasStart: () => typeof service?.start === 'function',
-    hasStartActivation: () => typeof service?.startActivation === 'function',
-    providerNames: (exclude?: readonly string[]): string[] => {
-      const excluded = new Set(exclude ?? ['web-ai'])
-      let listed: readonly string[] = []
-      try {
-        listed = service?.list?.() ?? []
-      } catch {
-        listed = []
-      }
-      if (listed.length > 0) return listed.filter((name) => !excluded.has(name))
-      return ['spawn', 'fork'].filter((name) => {
-        if (excluded.has(name)) return false
-        try {
-          return service?.getProvider?.(name) !== undefined
-        } catch {
-          return false
-        }
-      })
-    },
-    resolveProvider: (exclude?: readonly string[]): string | undefined => {
-      const names = facade.providerNames(exclude)
-      if (names.includes('spawn')) return 'spawn'
-      const clean = names.find((name) => {
-        try {
-          return service?.getProvider?.(name)?.inheritsParentContext === false
-        } catch {
-          return false
-        }
-      })
-      return clean ?? names[0]
-    },
-  }
-  return facade
+  return subagentsFacadeFromService(resolveService<DshSubagentRunner>(ctx, 'subagents'))
 }
 
 export function subagentsFacadeFromService(service: DshSubagentRunner | undefined): SubagentsFacade {
@@ -190,20 +154,6 @@ export async function startIsolatedRun(
     ok: false,
     text: 'ISOLATED_UNAVAILABLE: no compatible subagent start method is available; use mode="session" instead.',
   }
-}
-
-export async function waitForTreeWork(
-  facade: SubagentsFacade,
-  agent: DshAgent,
-): Promise<boolean> {
-  try {
-    if (typeof facade.service?.waitForTreeWork === 'function') {
-      return Boolean(await facade.service.waitForTreeWork(agent))
-    }
-  } catch {
-    // ignore
-  }
-  return false
 }
 
 export function registerSubagentProvider(

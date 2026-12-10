@@ -31,7 +31,7 @@ import type {
   DshToolsService,
 } from '../compat/types.js'
 
-export function serializeResourceBase(base: DshSkillResourceBase | undefined): string | undefined {
+function serializeResourceBase(base: DshSkillResourceBase | undefined): string | undefined {
   if (base === undefined) return undefined
   if (base.kind === 'directory') return base.path ? 'directory: ' + base.path : 'directory'
   if (base.kind === 'url') return base.url ? 'url: ' + base.url : 'url'
@@ -47,7 +47,7 @@ export interface ContextSnapshot {
   readonly fingerprint: string
 }
 
-export async function listSkillDirectory(root: string): Promise<string> {
+async function listSkillDirectory(root: string): Promise<string> {
   const lines: string[] = []
   const walk = async (rel: string, depth: number): Promise<void> => {
     if (lines.length > 80) return
@@ -93,7 +93,7 @@ async function isDirectory(path: string): Promise<boolean> {
  * Collect AGENTS.md / CLAUDE.md from the session cwd upward to the project root
  * (nearest ancestor containing .git), ancestors first, capped in length.
  */
-export async function collectProjectInstructions(
+async function collectProjectInstructions(
   cwd: string | undefined,
 ): Promise<ProjectInstructions | undefined> {
   if (!cwd) return undefined
@@ -323,5 +323,3 @@ export function createContextCollector(options: ContextCollectorOptions) {
     },
   }
 }
-
-export type ContextCollector = ReturnType<typeof createContextCollector>

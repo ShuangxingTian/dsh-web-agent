@@ -151,7 +151,7 @@ export function toolGroupOf(name: string): ToolGroup {
 }
 
 /** Whether a tool is enabled given the group switches. run_code is always transport-allowed. */
-export function isToolAllowedByGroups(
+function isToolAllowedByGroups(
   name: string,
   groups: Record<ToolGroup, boolean>,
 ): boolean {

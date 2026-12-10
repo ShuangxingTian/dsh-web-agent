@@ -6,7 +6,7 @@ export interface LatestResponseSnapshot {
   readonly isComplete: boolean
 }
 
-export interface SelectorCandidateResult<T extends Element = HTMLElement> {
+interface SelectorCandidateResult<T extends Element = HTMLElement> {
   readonly element: T
   readonly matchedSelector: string
 }

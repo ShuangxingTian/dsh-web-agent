@@ -535,5 +535,3 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
     },
   }
 }
-
-export type DelegateManager = ReturnType<typeof createDelegateManager>

@@ -26,7 +26,7 @@ export function sessionCwd(agent: DshAgent): string | undefined {
   return agent.session?.header?.cwd
 }
 
-export function sessionCreatedAt(agent: DshAgent): number {
+function sessionCreatedAt(agent: DshAgent): number {
   return agent.session?.header?.createdAt ?? 0
 }
 

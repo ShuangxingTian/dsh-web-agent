@@ -11,7 +11,7 @@ export function shouldDeferReply(inputText: string): boolean {
 }
 
 /** A parked reply keyed by the chat path it was produced in. */
-export interface PendingReplyLike {
+interface PendingReplyLike {
   readonly originPathname: string
 }
 

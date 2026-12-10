@@ -1,7 +1,7 @@
 {
   "name": "@dsh-web-agent/dsh-plugin",
   "description": "DeepSeek Harness bridge plugin for bidirectional Web AI (Gemini, ChatGPT, DeepSeek) integration over local WebSocket",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
