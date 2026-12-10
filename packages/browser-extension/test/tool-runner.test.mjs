@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ToolRunner, isParallelSafeCall } from '../dist/content/tool-runner.js'
+import { ToolRunner, isControlPlaneCall, isParallelSafeCall } from '../dist/content/tool-runner.js'
 import { PageLock } from '../dist/content/page-lock.js'
 
 const flush = async (times = 6) => { for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r)) }
@@ -136,7 +136,7 @@ test('non-empty input defers the reply; flush delivers it once the box is cleare
   assert.ok(h.adapter.filled.some((t) => t.includes('OK:read')))
 })
 
-test('interruptActive aborts the in-flight call and suppresses the reply', async () => {
+test('interruptActive aborts the in-flight call and still replies a terminal INTERRUPTED result', async () => {
   const h = makeHarness()
   h.ui.mode = 'full'
   let release
@@ -152,7 +152,8 @@ test('interruptActive aborts the in-flight call and suppresses the reply', async
   assert.equal(h.rpc.aborts[0].targetSessionId, 'sess-1')
   release()
   await p
-  assert.equal(h.adapter.submitted, 0, 'no reply after interrupt')
+  assert.equal(h.adapter.submitted, 1, 'terminal INTERRUPTED reply delivered after interrupt')
+  assert.ok(h.adapter.filled.some((t) => t.includes('INTERRUPTED')), 'reply carries INTERRUPTED result')
   assert.ok(h.ui.statuses.some((s) => s.text === '已中断'))
 })
 
@@ -425,4 +426,80 @@ test('markMessageProcessed by id alone also blocks pickup', async () => {
   h.runner.markMessageProcessed('m2')
   await drivePoll(h, [{ name: 'read', arguments: { path: 'a.txt' } }], 'm2')
   assert.equal(h.rpc.calls.length, 0)
+})
+
+test('isControlPlaneCall classification', () => {
+  assert.equal(isControlPlaneCall({ name: 'dsh_delegate_cancel', arguments: {} }), true)
+  assert.equal(isControlPlaneCall({ name: 'dsh_delegate_status', arguments: {} }), true)
+  assert.equal(isControlPlaneCall({ name: 'dsh_delegate', arguments: { on_busy: 'steer' } }), true)
+  assert.equal(isControlPlaneCall({ name: 'dsh_delegate', arguments: { on_busy: 'queue' } }), true)
+  assert.equal(isControlPlaneCall({ name: 'dsh_delegate', arguments: { on_busy: 'reject' } }), false)
+  assert.equal(isControlPlaneCall({ name: 'dsh_delegate', arguments: { mode: 'isolated' } }), false)
+  assert.equal(isControlPlaneCall({ name: 'read', arguments: {} }), false)
+})
+
+function makeBlockingBatch(h) {
+  let releaseGate
+  const gate = new Promise((r) => { releaseGate = r })
+  h.rpc.handler = async (params) => {
+    if (params.args?.on_busy === 'steer') {
+      return { ok: true, result: { callId: params.callId, content: JSON.stringify({ status: 'steered', target: 'next-step' }), isError: false } }
+    }
+    if (params.args?.on_busy === 'queue') {
+      return { ok: true, result: { callId: params.callId, content: JSON.stringify({ status: 'queued', target: 'next-turn' }), isError: false } }
+    }
+    if (params.name === 'dsh_delegate') await gate
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.name, isError: false } }
+  }
+  const batch = h.runner.executeCalls([{ name: 'dsh_delegate', arguments: { task: 'long sync delegate' } }])
+  return { batch, releaseGate }
+}
+
+for (const onBusy of ['steer', 'queue']) {
+  test(`on_busy=${onBusy} bypasses a running sync batch and replies to the web side`, async () => {
+    const h = makeHarness()
+    const { batch, releaseGate } = makeBlockingBatch(h)
+    await flush(5)
+    assert.equal(h.rpc.calls.length, 1, 'sync delegate occupies the batch')
+    h.adapter.response = {
+      messageId: 'm-' + onBusy,
+      text: toolBlock([{ name: 'dsh_delegate', arguments: { task: 'correct course', on_busy: onBusy } }]),
+      isComplete: true,
+    }
+    h.runner.pollOnce()
+    h.nowRef.value += 1000
+    h.runner.pollOnce()
+    await flush(8)
+    const bypassCall = h.rpc.calls.find((c) => c.args?.on_busy === onBusy)
+    assert.ok(bypassCall, onBusy + ' dispatched via bypass while batch running')
+    assert.equal(h.adapter.submitted, 1, 'control reply submitted to the web side')
+    const filled = h.adapter.filled.join('\n')
+    assert.ok(filled.includes(onBusy === 'steer' ? 'steered' : 'queued'), 'structured result in reply')
+    assert.ok(filled.includes('OK:dsh_delegate') === false, 'batch result not delivered early')
+    releaseGate()
+    await batch
+  })
+}
+
+test('interrupted batch still replies a terminal INTERRUPTED result to the web side', async () => {
+  const h = makeHarness()
+  let releaseFirst
+  const gate = new Promise((r) => { releaseFirst = r })
+  h.rpc.handler = async (params) => {
+    if (params.name === 'read') await gate
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.name, isError: false } }
+  }
+  const batch = h.runner.executeCalls([
+    { name: 'read', arguments: { path: 'a.txt' } },
+    { name: 'write', arguments: { path: 'b.txt' } },
+  ])
+  await flush(5)
+  assert.equal(h.rpc.calls.length, 1)
+  h.runner.interruptActive()
+  await batch
+  releaseFirst()
+  assert.equal(h.adapter.submitted, 1, 'terminal reply delivered despite interrupt')
+  const filled = h.adapter.filled.join('\n')
+  assert.ok(filled.includes('INTERRUPTED'), 'web side receives explicit INTERRUPTED results')
+  assert.equal(h.rpc.calls.length, 1, 'second call never dispatched after interrupt')
 })

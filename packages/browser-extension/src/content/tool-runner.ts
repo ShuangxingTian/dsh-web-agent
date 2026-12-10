@@ -147,6 +147,20 @@ function formatElapsed(ms: number): string {
  * isolated delegations, delegate status polls, skill loads and cancels.
  * Session-mode delegations and attach-file keep serial semantics.
  */
+/**
+ * Control-plane calls that must not wait behind a running batch: delegate
+ * status polls, cancels, and busy-session steer/queue injections. They are
+ * dispatched through the bypass and always answered (never fire-and-forget).
+ */
+export function isControlPlaneCall(call: ParsedWebToolCall): boolean {
+  if (call.name === 'dsh_delegate_cancel' || call.name === 'dsh_delegate_status') return true
+  if (call.name === 'dsh_delegate') {
+    const onBusy = (call.arguments as { on_busy?: unknown } | undefined)?.on_busy
+    return onBusy === 'steer' || onBusy === 'queue'
+  }
+  return false
+}
+
 export function isParallelSafeCall(call: ParsedWebToolCall): boolean {
   if (call.name === 'dsh_delegate_status' || call.name === 'dsh_get_skill' || call.name === 'dsh_delegate_cancel') {
     return true
@@ -169,7 +183,7 @@ export class ToolRunner {
   /** Message ids handed over from Direction-B turns (never re-picked by Direction A). */
   private readonly postTurnMessageIds = new Set<string>()
   /** Message keys whose cancel blocks already went through the bypass. */
-  private readonly bypassedCancelKeys = new Set<string>()
+  private readonly bypassedControlKeys = new Set<string>()
   private pendingReplies: PendingReply[] = []
   private preexistingMessageId = ''
   private callSeq = 0
@@ -298,41 +312,61 @@ export class ToolRunner {
   }
 
   /**
-   * Control bypass: a fresh dsh_delegate_cancel block that arrives while a
-   * long batch (e.g. a 300s delegate_status poll) is running is dispatched
-   * straight to the gateway without the tool-batch lock, and the blocking
-   * in-flight calls are aborted so the cancel takes effect immediately.
+   * Control-plane bypass: fresh control calls (cancel / busy steer / queue /
+   * status poll) that arrive while a batch is running (tool-batch lock held
+   * by a long in-flight call) are dispatched straight to the gateway without
+   * the lock. Every bypass result is formatted as a dsh_action result and
+   * delivered back (or parked while typing / during a web turn) — never
+   * fire-and-forget. A cancel additionally aborts the blocking in-flight
+   * calls once its own result has landed.
    */
-  private tryCancelBypass(key: string, calls: readonly ParsedWebToolCall[]): void {
-    const cancels = calls.filter((c) => c.name === 'dsh_delegate_cancel')
-    if (cancels.length === 0) return
-    if (cancels.length === calls.length) {
+  private async tryControlBypass(key: string, calls: readonly ParsedWebToolCall[]): Promise<void> {
+    const control = calls.filter(isControlPlaneCall)
+    if (control.length === 0) return
+    if (control.length === calls.length) {
       this.markProcessed(key)
-    } else if (!this.bypassedCancelKeys.has(key)) {
-      this.markBounded(this.bypassedCancelKeys, key)
+    } else if (!this.bypassedControlKeys.has(key)) {
+      this.markBounded(this.bypassedControlKeys, key)
     } else {
       return
     }
-    for (const call of cancels) this.dispatchCancelBypass(call)
-    this.abortInFlightCalls()
+    const results: ToolCallResult[] = []
+    let sawCancel = false
+    for (const call of control) {
+      if (call.name === 'dsh_delegate_cancel') sawCancel = true
+      results.push(await this.dispatchControlBypass(call))
+    }
+    if (sawCancel) this.abortInFlightCalls()
+    const reply = formatToolResultsForWeb(results)
+    const pathname = this.deps.getPathname()
+    if (shouldDeferReply(this.adapter.getInputText?.() ?? '')) {
+      this.pendingReplies.push({ formattedText: reply, attachments: [], originPathname: pathname })
+      this.ui.setPendingReplyCount(this.pendingReplies.length)
+      this.ui.appendLog('输入框非空，已暂存控制面回执（点「待回填」发送）', 'warn')
+      return
+    }
+    await this.deliverReply(reply, [], pathname).catch(() => undefined)
   }
 
-  private dispatchCancelBypass(call: ParsedWebToolCall): void {
-    const callId = `web-${this.now()}-cancel-${++this.callSeq}`
+  private async dispatchControlBypass(call: ParsedWebToolCall): Promise<ToolCallResult> {
+    const callId = `web-${this.now()}-control-${++this.callSeq}`
     const targetSessionId = this.deps.getTargetSessionId()
-    this.ui.appendLog(`⏭ 检测到取消指令，直连派发 ${call.name}`, 'warn')
-    void this.rpc
-      .callTool({
+    this.ui.appendLog(`⏭ 控制面旁路直发 ${call.name}`, 'warn')
+    let res: ToolsCallResponse
+    try {
+      res = await this.callToolWithGuard({
         callId,
         name: call.name,
         args: call.arguments,
         siteId: this.adapter.id,
         ...(targetSessionId ? { targetSessionId } : {}),
       })
-      .then(
-        () => undefined,
-        () => undefined,
-      )
+    } catch (err) {
+      res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+    if (res.ok) return res.result
+    if (res.error?.includes('WebSocket not connected')) this.ui.setConnected(false)
+    return { callId, content: res.error ?? 'Bridge call failed', isError: true }
   }
 
   /** Abort every in-flight guarded call (resolve guards + bridge aborts). */
@@ -357,13 +391,13 @@ export class ToolRunner {
     const { key } = detected
     let { calls } = detected
     if (this.running || this.pendingCalls !== null || pageHeld) {
-      this.tryCancelBypass(key, calls)
+      void this.tryControlBypass(key, calls)
       return
     }
-    if (this.bypassedCancelKeys.has(key)) {
-      // Cancels in this message already went through the bypass; run the rest.
-      this.bypassedCancelKeys.delete(key)
-      calls = calls.filter((c) => c.name !== 'dsh_delegate_cancel')
+    if (this.bypassedControlKeys.has(key)) {
+      // Control calls in this message already went through the bypass; run the rest.
+      this.bypassedControlKeys.delete(key)
+      calls = calls.filter((c) => !isControlPlaneCall(c))
       if (calls.length === 0) {
         this.markProcessed(key)
         return
@@ -594,13 +628,22 @@ export class ToolRunner {
       const collectedAttachments: ToolAttachment[] = attachmentsByIndex.flat()
 
       if (aborted) {
+        // Interrupt must always answer: backfill INTERRUPTED results for
+        // calls that never ran, then fall through to the shared reply path
+        // so the web side receives a terminal dsh_action result.
+        for (let i = 0; i < calls.length; i++) {
+          if (!results[i]) {
+            results[i] = {
+              callId: `web-${this.now()}-${i}-interrupted-${++this.callSeq}`,
+              content: 'INTERRUPTED: tool call interrupted by user',
+              isError: true,
+            }
+          }
+        }
         this.ui.setStatus('已中断', 'warn', false)
-        return
-      }
-
-      // Anti-crosstalk: if the user switched conversations mid-flight, never
-      // inject the stale result into a different chat.
-      if (this.deps.getPathname() !== originPathname) {
+      } else if (this.deps.getPathname() !== originPathname) {
+        // Anti-crosstalk: if the user switched conversations mid-flight, never
+        // inject the stale result into a different chat.
         this.ui.appendLog('⚠ 检测到已切换对话，已中止结果回填', 'warn')
         this.ui.setStatus('已切换对话，回填中止', 'warn', false)
         return
