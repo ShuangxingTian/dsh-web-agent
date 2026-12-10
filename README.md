@@ -11,7 +11,8 @@
   - 直接桥接 DSH 原生 `ctx.tools`（文件读写、检索、会话历史、Skill、终端等），自动截断超长输出并落盘 `spill`。
   - 内置 **`dsh_delegate`** 双模式委派：`mode: 'session'`（默认，在当前绑定会话内多轮连续修改；会话正忙时可通过 `on_busy: 'steer' | 'queue' | 'reject'`（默认）直接插话当前运行轮次、排入下一轮自动接续或拒绝）与 `mode: 'isolated'`（基于绑定会话 cwd/权限/skills 派生一次性干净子 Agent，零污染主会话）；两者均支持 `async: true` + `dsh_delegate_status` 轮询（`wait_ms≤60000`，running 时返回 `elapsedMs` 与进度字段 `stepCount`/`lastTool`/`lastStep`/`inbox`）、`dsh_delegate_cancel` 取消（清未消费 inbox）。同轮多个 `isolated` 块真并行执行并按原序汇总（session 串行）；`dsh_delegate_cancel`、`dsh_delegate_status` 与 on_busy steer/queue 走非阻塞控制面旁路且必回执，中断时 Web 侧必收到终态 `INTERRUPTED` 回包。
   - **多会话显式绑定与防串台**：每个网页标签页独立维护 `targetSessionId`（默认自动跟随活跃 DSH 会话，可手动锁定到指定会话，按 origin+pathname 持久化）；`tools.list` 返回 `sessionInfo` 与 `availableSessions`，切换会话自动触发 `contextUpdate` 并刷新 cwd / AGENTS.md / skills；结果回填前校验页面未切换对话，杜绝跨会话串台。
-  - 网页悬浮条支持实时红/绿连接灯、一键「注入工具」、`请求 / 只读 / 全权` 三档审批切换、会话绑定下拉（自动跟随 / 锁定指定会话）、自由拖拽与滚动日志抽屉。
+  - **模式感知与隔离 PTC**：工具暴露对齐宿主 `agentPreset`（`standard` / `ptc` / `minimal` / `cordis`），PTC 模式仅暴露隔离原生的 `dsh_ptc`（经 `ctx.ptcRuntime` one-shot 运行、子调用零会话日志写入，禁顶层直调原生工具）；无参 `dsh_delegate_status()` 即可查询绑定主会话实时状态（idle/running、`agentPreset`、lastTurn）。
+  - 网页悬浮条支持实时红/绿连接灯、一键「注入工具」、`请求 / 只读 / 全权` 三档审批切换、文件/终端/LSP/MCP/PTC/委派/图片 7 个工具分组（含 `PTC`）切换、双主题自定义会话下拉（自动跟随 / 锁定指定会话）、自由拖拽与滚动日志抽屉。
 - **方向 B（DSH 本体 → 网页 AI）**：
   - 将网页端注册为外部 `SubagentProvider`（`web-ai` / `web_ai_subagent`），DSH 主模型可按任务级委派网页端完成架构评审或长上下文分析，避开高频 step 风控与系统提示词冲突。
   - `web_ai_launch` 支持 `newTab` / `targetSessionId`：真新建返回 `status: 'opened'`，复用忙碌/异会话绑定标签页时返回 `warning`；TabPool 按会话归属隔离标签页（跨会话偷用以 `TAB_BOUND_TO_OTHER_SESSION:` 拒绝，无可用标签以 `TAB_BUSY:` fail-fast 拒绝）；`/api/status` 每标签透出 `clientId` / `boundSessionId` / `effectiveSessionId` / `pageStatus` / `leased` 及顶层 `waiters`。
@@ -83,7 +84,7 @@ pnpm install
 默认配置见 `packages/dsh-plugin/cordis.patch.yml`（如果克隆路径与默认不同，可同步修改或删除其中的 `extensionDir`，留空时会自动解析同仓库下的 `packages/browser-extension`）：
 
 - 本地监听地址：`127.0.0.1:18765`（端口占用时自动回退至随机端口）
-- 默认工具白名单：文件读写/检索、会话查询、终端、Skill、LSP/MCP 及 `dsh_delegate`（默认屏蔽 `run_code` 与原始 `subagent*` / `wait_agent` 防会话损坏与游离回调）
+- 默认工具白名单：文件读写/检索、会话查询、终端、Skill、LSP/MCP 及 `dsh_delegate`、`dsh_ptc`（默认屏蔽 `run_code` 与原始 `subagent*` / `wait_agent` 防会话损坏与游离回调）
 - 注册外部子代理工具：`web_ai_subagent`（`provider: web-ai`，支持 `gemini` / `chatgpt` / `deepseek` / `claude`）
 
 ### 3. 启动并配对浏览器
@@ -103,19 +104,11 @@ pnpm install
 ## 开发与测试
 
 ```bash
-# 全量构建（含 dsh-plugin 桌面端 client.js 复制）
-pnpm run build
-
-# 类型检查
-pnpm run typecheck
-
-# 运行单元测试
-node --test \
-  packages/dsh-plugin/test/*.test.mjs \
-  packages/browser-extension/test/*.test.mjs
+# 提交前全绿门禁（涵盖 typecheck、build、node --check、两包全量测试及 architecture.test.mjs 静态 0 环检查）
+pnpm verify
 ```
 
-单测基线（2026-12-10）：dsh-plugin 98 项 + browser-extension 126 项 = 224 项全绿；另需确认全仓 0 循环依赖。架构与工程不变量见 [AGENTS.md](./AGENTS.md)。
+单测基线（2026-12-10）：dsh-plugin 143 项 + browser-extension 151 项 = 294 项全绿；另需确认全仓 0 循环依赖。架构与工程不变量见 [AGENTS.md](./AGENTS.md)。
 
 ## License
 
