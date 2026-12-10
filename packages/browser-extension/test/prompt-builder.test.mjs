@@ -165,12 +165,20 @@ test('dsh_delegate_cancel note describes real session abort / isolated dispose s
   assert.ok(prompt.includes('同步调用无 jobId，需通过悬浮栏中断'))
 })
 
-test('dsh_attach_file note is only rendered when the tool is present', () => {
+test('dsh_attach_file appears only via its tool-list signature (no duplicate capability note)', () => {
   const withAttach = buildToolsSystemPrompt([delegate, attach])
-  assert.ok(withAttach.includes('dsh_attach_file(path，可选 caption)：附加 ≤10MB'))
+  assert.ok(withAttach.includes('- dsh_attach_file(path*: string)'), 'tool-list signature present')
+  assert.ok(!withAttach.includes('可选 caption)：附加 ≤10MB'), 'duplicate capability note removed (signature carries the size note)')
   const withoutAttach = buildToolsSystemPrompt([delegate, delegateStatus])
-  assert.ok(!withoutAttach.includes('dsh_attach_file'), 'attach note must be absent when tool is not injected')
+  assert.ok(!withoutAttach.includes('dsh_attach_file'), 'attach must be absent when tool is not injected')
   assert.ok(!withoutAttach.includes('≤10MB'), 'attach wording must be absent when tool is not injected')
+})
+
+test('section 1 wording: json blocks only, one or more blocks per turn', () => {
+  const prompt = buildToolsSystemPrompt([nativeRead, delegate])
+  assert.ok(prompt.includes('调用本地工具时，只输出 ```json 块（同轮不要夹带问句或说明）：'))
+  assert.ok(prompt.includes('- 一轮可包含一个或多个调用块；不要臆造未列出的工具。'))
+  assert.ok(!prompt.includes('只输出一个'))
 })
 
 test('no async/status/cancel capability text leaks into section 1 (no duplicate paragraphs)', () => {

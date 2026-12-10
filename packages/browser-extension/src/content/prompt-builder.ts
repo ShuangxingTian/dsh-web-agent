@@ -169,9 +169,9 @@ export function buildToolsSystemPrompt(
   lines.push('# DSH Web Agent')
   lines.push('')
   lines.push('## 1) Web 桥接调用协议')
-  lines.push('每次调用本地工具，只输出一个 ```json 块（同轮不要夹带问句或说明）：')
+  lines.push('调用本地工具时，只输出 ```json 块（同轮不要夹带问句或说明）：')
   lines.push('{"dsh_action":"call","name":"tool_name","purpose":"简短原因","arguments":{}}')
-  lines.push('- 一轮可包含多个调用块；不要臆造未列出的工具。')
+  lines.push('- 一轮可包含一个或多个调用块；不要臆造未列出的工具。')
   if (hasNative && hasDelegate) {
     lines.push('- 单步操作可直接调用下方列出的原生工具（如 read / write / edit / glob / grep、terminal_* 等）。')
     lines.push('- 多步 / 复杂 / 长耗时任务用 dsh_delegate 委派给 DSH 主模型；若某工具分组被禁用或调用被权限拦截，也可改走 dsh_delegate。')
@@ -226,9 +226,6 @@ export function buildToolsSystemPrompt(
   }
   if (hasDelegateCancel) {
     capabilityNotes.push('- dsh_delegate_cancel(job_id)：仅取消 async: true 任务；session 模式会真正中止底层 DSH 当前轮并等待空闲，isolated 会中止并销毁子代理（失败返回 CANCEL_FAILED / CANCEL_TIMEOUT）；同步调用无 jobId，需通过悬浮栏中断。')
-  }
-  if (hasAttach) {
-    capabilityNotes.push('- dsh_attach_file(path，可选 caption)：附加 ≤10MB 的本地图片/文档到当前网页对话。')
   }
   if (capabilityNotes.length > 0) {
     lines.push('')
