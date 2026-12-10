@@ -275,7 +275,7 @@ export function registerToolBridge(
             return { callId: params.callId, content: '未知 job_id: ' + jobId, isError: true }
           }
           const waitMs = typeof params.args?.wait_ms === 'number'
-            ? Math.max(0, Math.min(params.args.wait_ms, 60000))
+            ? Math.max(0, Math.min(params.args.wait_ms, 300000))
             : 0
           await delegateManager.waitForJob(job, waitMs)
           const status = delegateManager.statusResult(job)

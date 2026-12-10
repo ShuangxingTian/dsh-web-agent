@@ -84,7 +84,7 @@ interface PendingReply {
 
 const STABLE_WINDOW_MS = 800
 const MAX_PROCESSED_KEYS = 500
-const DEFAULT_CALL_TIMEOUT_MS = 300_000
+const DEFAULT_CALL_TIMEOUT_MS = 360_000
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))

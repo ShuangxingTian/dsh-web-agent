@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SpillWriter, DEFAULT_MAX_RESULT_CHARS, executeAttachFile } from '../dist/bridge/file-io.js'
-import { makeToolFilter, DEFAULT_READONLY_ALLOW_TOOLS } from '../dist/bridge/schemas.js'
+import { makeToolFilter, DEFAULT_READONLY_ALLOW_TOOLS, DSH_DELEGATE_STATUS_SCHEMA } from '../dist/bridge/schemas.js'
 
 test('makeToolFilter: deny always wins over allow, prefix patterns work', () => {
   const { isAllowed } = makeToolFilter(['read', 'write*', 'session_*'], ['session_search', 'run_code'])
@@ -78,4 +78,9 @@ test('executeAttachFile validates path, size cap and returns attachment metadata
 
 test('DEFAULT_MAX_RESULT_CHARS is the historical 12000 default', () => {
   assert.equal(DEFAULT_MAX_RESULT_CHARS, 12000)
+})
+
+test('dsh_delegate_status wait_ms cap is 300000 (5 minutes)', () => {
+  assert.match(DSH_DELEGATE_STATUS_SCHEMA.description, /wait_ms \(max 300000\)/)
+  assert.match(DSH_DELEGATE_STATUS_SCHEMA.parameters.properties.wait_ms.description, /capped at 300000/)
 })

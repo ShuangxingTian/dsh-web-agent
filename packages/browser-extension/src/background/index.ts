@@ -292,7 +292,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       void chrome.storage.local.get('__dsh_keepalive').catch(() => undefined)
     }, 20_000)
     void (wsClient.authenticated ? Promise.resolve(true) : wsClient.connect())
-      .then(() => wsClient.request<ToolCallResult>('tools.call', params))
+      // Bounded above the content-side 360s guard and the 300s delegate_status wait cap.
+      .then(() => wsClient.request<ToolCallResult>('tools.call', params, { timeoutMs: 420_000 }))
       .then((res) => sendResponse({ ok: true, result: res }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
       .finally(() => clearInterval(keepalive))

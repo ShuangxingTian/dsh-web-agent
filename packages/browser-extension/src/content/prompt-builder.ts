@@ -221,7 +221,7 @@ export function buildToolsSystemPrompt(
     capabilityNotes.push('  · mode: "session"（默认）：共享绑定会话上下文、串行执行；会话正忙会立即返回 SESSION_BUSY:（请等待、先取消，或改用 mode: "isolated"）。')
     capabilityNotes.push('  · context：传 2–5 行增量简报（两次委派之间新增的决策、观察或文件改动），避免信息断层。')
     if (hasDelegateStatus) {
-      capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤60000) 轮询，返回 running / completed / failed / cancelled 及 elapsedMs。')
+      capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤300000) 轮询，返回 running / completed / failed / cancelled 及 elapsedMs。')
     }
   }
   if (hasDelegateCancel) {
