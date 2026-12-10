@@ -70,7 +70,7 @@ pnpm run build
 }
 ```
 
-> Windows 路径示例：`"link:D:/code/dsh-web-agent/packages/dsh-plugin"`（使用正斜杠 `/`）。
+> Windows 路径示例：`"link:D:/Code/dsh-web-agent/packages/dsh-plugin"`（使用正斜杠 `/`）。
 
 在 Profile 目录执行一次安装并重启 DSH 桌面端：
 

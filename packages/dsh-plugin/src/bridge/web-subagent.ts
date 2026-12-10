@@ -63,6 +63,7 @@ export function createWebAiSubagentProvider(
     name: options.providerName ?? 'web-ai',
     capabilities: {
       agentOptions: false,
+      agentPreset: true,
       outputSchema: false,
       depthLimit: true,
     },

@@ -262,6 +262,7 @@ export interface DshSubagentProvider {
   readonly name: string
   readonly capabilities: {
     readonly agentOptions: boolean
+    readonly agentPreset: boolean
     readonly outputSchema: boolean
     readonly depthLimit: boolean
   }

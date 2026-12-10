@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   MAX_LOGS,
@@ -143,4 +144,15 @@ test('position parse/serialize round-trip and rejection of malformed values', ()
   assert.equal(parseStoredPosition('not json'), null)
   assert.equal(parseStoredPosition('{"left":"12","top":34}'), null)
   assert.equal(parseStoredPosition('{"left":12}'), null)
+})
+
+test('floating bar template has a single .wrap and cleans stale hosts before mount (regression)', () => {
+  const src = readFileSync(new URL('../dist/ui/floating-bar.js', import.meta.url), 'utf8')
+  const count = (needle) => src.split(needle).length - 1
+  assert.equal(count('class="wrap"'), 1, 'exactly one .wrap in template')
+  assert.equal(count('id="wrap"'), 1)
+  assert.equal(count('id="pill"'), 1)
+  const cleanup = src.indexOf("querySelectorAll('#dsh-web-agent-root')")
+  assert.ok(cleanup >= 0, 'stale host cleanup present')
+  assert.ok(cleanup < src.indexOf('createElement('), 'cleanup runs before creating the new host')
 })

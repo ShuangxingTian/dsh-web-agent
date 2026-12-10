@@ -137,6 +137,7 @@ export function createFloatingBar(
   siteName: string,
   callbacks: FloatingBarCallbacks,
 ): FloatingBarHandle {
+  document.querySelectorAll('#dsh-web-agent-root').forEach((h) => h.remove())
   const host = document.createElement('div')
   host.id = 'dsh-web-agent-root'
   host.style.cssText =
@@ -146,44 +147,6 @@ export function createFloatingBar(
   shadow.innerHTML = `
     <style>${FLOATING_BAR_STYLES}</style>
     <div class="wrap" id="wrap">
-      <div class="pill" id="pill">
-        <button class="conn-dot" id="conn-dot" title="未连接 DSH · 点击重连"></button>
-        <button id="inject">注入工具</button>
-        <button id="pending-replies" class="pending-replies hidden" title="已暂存工具结果以免打断输入；发送或清空输入框后点击回填">待回填</button>
-        <button id="toggle-auto" class="perm-ask" title="权限模式：请求权限（点击切换）">请求权限</button>
-        <button id="handoff" title="生成本会话的接力上下文，供新会话继续">跨会话接力</button>
-        <button id="interrupt" class="danger hidden" title="中止当前正在执行的工具调用">中断</button>
-        <button id="theme" class="icon-btn" title="当前暗色 · 点击切换亮色">☾</button>
-        <button id="expand" class="expand">▴<span id="badge" class="badge hidden">0</span></button>
-      </div>
-      <div class="drawer" id="drawer">
-        <div class="drawer-head">
-          <div class="head-main">
-            <div class="site" id="site-label">DSH · ${siteName}</div>
-            <div class="drawer-status" id="drawer-status">空闲</div>
-          </div>
-          <button id="clear">清空</button>
-        </div>
-        <div class="bind-row">
-          <span class="bind-label">绑定会话</span>
-          <select id="session-select" title="选择要绑定的 DSH 会话；自动跟随 = 当前活跃会话"></select>
-          <button id="session-refresh" title="刷新会话列表">↻</button>
-        </div>
-        <div class="perm-row">
-          <span class="groups-title" id="groups-title">工具权限</span>
-          <div class="groups" id="groups"></div>
-        </div>
-        <div class="pending hidden" id="pending">
-          <div class="pending-title" id="pending-title">待执行 0 个工具</div>
-          <div class="tags" id="pending-tags"></div>
-          <div class="pending-actions">
-            <button id="approve" class="primary">执行</button>
-            <button id="dismiss">跳过</button>
-          </div>
-        </div>
-        <div class="logs" id="logs"></div>
-      </div>
-    </div>    <div class="wrap" id="wrap">
       <div class="pill" id="pill">
         <button class="conn-dot" id="conn-dot" title="未连接 DSH · 点击重连"></button>
         <button id="inject">注入工具</button>

@@ -23,6 +23,7 @@ test('provider flattens prompt blocks, maps site/newChat options and result', as
   const runner = makeRunner(async () => okResult('done'))
   const provider = createWebAiSubagentProvider(runner, { defaultSite: 'deepseek', newChatPerRun: true })
   assert.equal(provider.name, 'web-ai')
+  assert.equal(provider.capabilities.agentPreset, true)
   assert.equal(provider.inheritsParentContext, false)
   const run = await provider.start({
     cwd: 'D:/proj',
