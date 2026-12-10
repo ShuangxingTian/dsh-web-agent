@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createDelegateManager, executeMainAgentDelegation } from '../dist/bridge/delegate-manager.js'
+import { createDelegateManager, executeMainAgentDelegation, inspectSessionStatus } from '../dist/bridge/delegate-manager.js'
 
 const tick = () => new Promise((r) => setImmediate(r))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -251,3 +251,53 @@ test('isolated mode rejects on_busy queue/steer outright', async () => {
   }
   assert.equal(activations, 0, 'isolated child never started')
 })
+
+test('inspectSessionStatus: idle snapshot carries preset + turn boundary', async () => {
+  const a = { id: 's1', status: 'idle', session: { id: 'sess-1', header: { cwd: 'D:/p' } } }
+  const ctx = {
+    agents: { turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 4 }) },
+    agentPresets: { presetForSession: () => 'ptc' },
+  }
+  const snap = await inspectSessionStatus(ctx, a, 0, new AbortController().signal)
+  assert.equal(snap.status, 'idle')
+  assert.equal(snap.sessionId, 'sess-1')
+  assert.equal(snap.agentPreset, 'ptc')
+  assert.equal(snap.lastTurn, 4)
+  assert.equal(snap.openTurn, false)
+  assert.equal(snap.activeJobId, undefined)
+})
+
+test('inspectSessionStatus: open turn + active job progress/inbox surfaced', async () => {
+  const a = { id: 's1', status: 'running', session: { id: 'sess-1', header: {} }, inbox: { nextStep: [1], nextTurn: [] } }
+  const ctx = { agents: { turnBoundaryOf: () => ({ openTurnStartSeq: 12, lastTurn: 2 }) } }
+  const job = { id: 'job-1', stepCount: 3, lastTool: 'read', lastStep: 'assistant', lastActivityAt: 42 }
+  const snap = await inspectSessionStatus(ctx, a, 0, new AbortController().signal, job)
+  assert.equal(snap.status, 'running')
+  assert.equal(snap.openTurn, true)
+  assert.equal(snap.activeJobId, 'job-1')
+  assert.deepEqual(snap.progress, { stepCount: 3, lastTool: 'read', lastStep: 'assistant', lastActivityAt: 42 })
+  assert.deepEqual(snap.inbox, { nextStep: 1, nextTurn: 0 })
+})
+
+test('inspectSessionStatus: waitMs blocks until idle, budget returns running', async () => {
+  const flipping = {
+    id: 's1', status: 'running', session: { id: 'sess-1', header: {} },
+    whenIdle: () => new Promise((r) => setTimeout(() => { flipping.status = 'idle'; r() }, 30)),
+  }
+  const waited = await inspectSessionStatus({}, flipping, 5000, new AbortController().signal)
+  assert.equal(waited.status, 'idle')
+  const stuck = { id: 's1', status: 'running', session: { id: 'sess-1', header: {} }, whenIdle: () => new Promise(() => {}) }
+  const startedAt = Date.now()
+  const timed = await inspectSessionStatus({}, stuck, 40, new AbortController().signal)
+  assert.equal(timed.status, 'running')
+  assert.ok(Date.now() - startedAt < 1000, 'wait budget must bound the inspection')
+})
+
+test('runningSessionJob exposes the owning session job', async () => {
+  const manager = createDelegateManager({ subagents: fakeSubagents({ result: () => new Promise(() => {}) }), isolatedDisposeTimeoutMs: 50 })
+  const job = manager.startJob(agent, 'session', { task: 'long' })
+  assert.equal(manager.runningSessionJob('a')?.id, job.id)
+  assert.equal(manager.runningSessionJob('other'), undefined)
+  manager.dispose()
+})
+

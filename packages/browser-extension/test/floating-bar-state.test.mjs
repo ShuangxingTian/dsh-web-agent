@@ -7,6 +7,7 @@ import {
   computeSessionLabel,
   computeSiteLabelText,
   connDotTitle,
+  formatSessionOptionLabel,
   logsKeyFor,
   nextTheme,
   parseLogs,
@@ -17,10 +18,12 @@ import {
   resolveStoredPermission,
   serializeLogs,
   serializePosition,
+  shortenSessionId,
   timeStamp,
   toggleGroup,
   workspaceName,
 } from '../dist/ui/floating-bar-state.js'
+import { FLOATING_BAR_STYLES } from '../dist/ui/floating-bar-styles.js'
 
 const entry = (text, level = 'idle', time = '10:00:00') => ({ time, text, level })
 
@@ -155,4 +158,59 @@ test('floating bar template has a single .wrap and cleans stale hosts before mou
   const cleanup = src.indexOf("querySelectorAll('#dsh-web-agent-root')")
   assert.ok(cleanup >= 0, 'stale host cleanup present')
   assert.ok(cleanup < src.indexOf('createElement('), 'cleanup runs before creating the new host')
+})
+
+test('floating bar: ptc group pill carries an explanatory tooltip', () => {
+  const src = readFileSync(new URL('../dist/ui/floating-bar.js', import.meta.url), 'utf8')
+  assert.ok(src.includes('PTC 程序通道'), 'ptc tooltip text present in the built floating bar')
+  assert.ok(src.includes('tools.*'), 'tooltip explains the tools.* program transport')
+})
+
+test('shortenSessionId collapses UUID-shaped session ids to the first segment', () => {
+  assert.equal(shortenSessionId('session-ae262cb2-b0f6-4665-9abc-0123456789ab'), 'session-ae262cb2')
+  assert.equal(shortenSessionId('ae262cb2-b0f6-4665-9abc-0123456789ab'), 'ae262cb2')
+  assert.equal(shortenSessionId('sess-1'), 'sess-1')
+  assert.equal(shortenSessionId(''), '')
+  assert.equal(shortenSessionId('  session-ae262cb2-b0f6-4665-9abc-0123456789ab  '), 'session-ae262cb2')
+})
+
+test('shortenSessionId truncates over-long non-UUID ids with an ellipsis', () => {
+  const long = 'session-' + 'x'.repeat(40)
+  const shortened = shortenSessionId(long)
+  assert.ok(shortened.length <= 24, 'capped length: ' + shortened.length)
+  assert.ok(shortened.endsWith('…'), 'ellipsis terminator')
+  assert.ok(long.startsWith(shortened.slice(0, -1)), 'prefix preserved')
+})
+
+test('formatSessionOptionLabel: compact text + full hover title', () => {
+  const full = formatSessionOptionLabel({
+    sessionId: 'session-ae262cb2-b0f6-4665-9abc-0123456789ab',
+    title: '  My Long Session Title  ',
+    cwd: 'D:/code/some-project',
+  })
+  assert.equal(full.text, 'My Long Session Title（some-project）')
+  assert.ok(full.title.includes('My Long Session Title'), 'title keeps the full session title')
+  assert.ok(full.title.includes('session-ae262cb2-b0f6-4665-9abc-0123456789ab'), 'title keeps the full session id')
+  assert.ok(full.title.includes('D:/code/some-project'), 'title keeps the workspace path')
+
+  const untitled = formatSessionOptionLabel({ sessionId: 'session-ae262cb2-b0f6-4665-9abc-0123456789ab', cwd: 'D:/code/proj' })
+  assert.equal(untitled.text, 'session-ae262cb2（proj）', 'untitled sessions fall back to the shortened id')
+
+  const bare = formatSessionOptionLabel({ sessionId: 'sess-9' })
+  assert.equal(bare.text, 'sess-9')
+  assert.equal(bare.title, 'sess-9')
+})
+
+test('floating bar styles: color-scheme per theme + session menu width/ellipsis constraints', () => {
+  assert.ok(FLOATING_BAR_STYLES.includes('color-scheme: dark'), 'dark color-scheme present')
+  assert.ok(FLOATING_BAR_STYLES.includes('color-scheme: light'), 'light color-scheme present')
+  assert.ok(FLOATING_BAR_STYLES.includes('.session-menu'), 'custom session menu styled')
+  assert.ok(FLOATING_BAR_STYLES.includes('left: 0; right: 0'), 'menu spans the picker width only')
+  assert.ok(FLOATING_BAR_STYLES.includes('max-width: 100%'), 'menu width capped at drawer width')
+  assert.ok(FLOATING_BAR_STYLES.includes('text-overflow: ellipsis'), 'item ellipsis present')
+  assert.ok(FLOATING_BAR_STYLES.includes('white-space: nowrap'), 'item single-line present')
+  assert.ok(FLOATING_BAR_STYLES.includes('overflow: hidden'), 'item overflow hidden present')
+  assert.ok(FLOATING_BAR_STYLES.includes('max-height: 220px'), 'menu scroll cap present')
+  assert.ok(FLOATING_BAR_STYLES.includes('overflow-y: auto'), 'menu scrolls internally')
+  assert.ok(!FLOATING_BAR_STYLES.includes('#session-select'), 'native select styles removed')
 })

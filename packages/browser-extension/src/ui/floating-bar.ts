@@ -42,6 +42,7 @@ import {
   computeSessionLabel,
   computeSiteLabelText,
   connDotTitle,
+  formatSessionOptionLabel,
   logsKeyFor,
   nextTheme,
   parseLogs,
@@ -52,9 +53,9 @@ import {
   resolveStoredPermission,
   serializeLogs,
   serializePosition,
+  shortenSessionId,
   timeStamp,
   toggleGroup,
-  workspaceName,
   type BarStatusLevel,
   type FloatingBarTheme,
   type LogEntry,
@@ -174,7 +175,10 @@ export function createFloatingBar(
         </div>
         <div class="bind-row">
           <span class="bind-label">绑定会话</span>
-          <select id="session-select" title="选择要绑定的 DSH 会话；自动跟随 = 当前活跃会话"></select>
+          <div class="session-picker" id="session-picker">
+            <button type="button" id="session-trigger" class="session-trigger" aria-label="选择要绑定的 DSH 会话；自动跟随 = 当前活跃会话"><span class="session-trigger-label" id="session-trigger-label">自动跟随</span><span class="session-caret">▾</span></button>
+            <div class="session-menu hidden" id="session-menu" role="listbox"></div>
+          </div>
           <button id="session-refresh" title="刷新会话列表">↻</button>
         </div>
         <div class="perm-row">
@@ -219,7 +223,10 @@ export function createFloatingBar(
   const logsEl = q<HTMLDivElement>('logs')
   const groupsEl = q<HTMLDivElement>('groups')
   const siteLabel = q<HTMLDivElement>('site-label')
-  const sessionSelect = q<HTMLSelectElement>('session-select')
+  const sessionPicker = q<HTMLDivElement>('session-picker')
+  const sessionTrigger = q<HTMLButtonElement>('session-trigger')
+  const sessionTriggerLabel = q<HTMLSpanElement>('session-trigger-label')
+  const sessionMenu = q<HTMLDivElement>('session-menu')
   const sessionRefresh = q<HTMLButtonElement>('session-refresh')
 
   const logs: LogEntry[] = []
@@ -292,7 +299,9 @@ export function createFloatingBar(
       btn.textContent = GROUP_LABELS[group]
       btn.title = group === 'attach'
         ? '允许附加本地图片或文件到对话'
-        : '点击切换「' + GROUP_LABELS[group] + '」分组'
+        : group === 'ptc'
+          ? 'PTC 程序通道：允许网页 AI 在 DSH 内用一段程序批量调用原生 tools.*（关闭后 dsh_ptc 不注入、其可调用签名一并隐藏）'
+          : '点击切换「' + GROUP_LABELS[group] + '」分组'
       btn.addEventListener('click', () => {
         groups = toggleGroup(groups, group)
         renderGroups()
@@ -442,6 +451,7 @@ export function createFloatingBar(
 
   const openDrawer = (open: boolean): void => {
     drawerOpen = open
+    if (!open) closeSessionMenu()
     drawer.style.display = open ? 'block' : 'none'
     expandBtn.firstChild!.textContent = open ? '▾' : '▴'
     if (open) positionDrawer()
@@ -639,27 +649,72 @@ export function createFloatingBar(
     siteLabel.title = siteLabel.textContent
   }
 
-  function renderSessionSelect(): void {
-    sessionSelect.replaceChildren()
-    const auto = document.createElement('option')
-    auto.value = ''
-    auto.textContent = '自动跟随'
-    sessionSelect.append(auto)
-    for (const s of availableSessions) {
-      const opt = document.createElement('option')
-      opt.value = s.sessionId
-      const t = s.title?.trim()
-      const ws = workspaceName(s.cwd)
-      opt.textContent = (t || s.sessionId) + (ws ? '（' + ws + '）' : '')
-      sessionSelect.append(opt)
+  let sessionMenuOpen = false
+
+  function closeSessionMenu(): void {
+    sessionMenuOpen = false
+    sessionMenu.classList.add('hidden')
+  }
+
+  function currentSessionLabel(): { text: string; title: string } {
+    if (!selectedSessionId) return { text: '自动跟随', title: '自动跟随当前活跃会话' }
+    const found = availableSessions.find((s) => s.sessionId === selectedSessionId)
+    if (found) return formatSessionOptionLabel(found)
+    return {
+      text: shortenSessionId(selectedSessionId) + '（未在列表）',
+      title: selectedSessionId + '（未在列表）',
     }
+  }
+
+  function renderSessionTrigger(): void {
+    const label = currentSessionLabel()
+    sessionTriggerLabel.textContent = label.text
+    sessionTrigger.title = label.title
+  }
+
+  function selectSession(sessionId: string): void {
+    selectedSessionId = sessionId
+    closeSessionMenu()
+    updateSiteLabel()
+    setConnected(connectedState)
+    renderSessionMenu()
+    try {
+      callbacks.onBindSession(sessionId)
+    } catch {
+      // ignore
+    }
+  }
+
+  function renderSessionMenu(): void {
+    sessionMenu.replaceChildren()
+    const addItem = (sessionId: string, label: { text: string; title: string }): void => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'session-item' + (sessionId === selectedSessionId ? ' selected' : '')
+      btn.dataset.sessionId = sessionId
+      btn.setAttribute('role', 'option')
+      btn.setAttribute('aria-selected', sessionId === selectedSessionId ? 'true' : 'false')
+      btn.textContent = label.text
+      btn.title = label.title
+      btn.addEventListener('click', () => selectSession(sessionId))
+      sessionMenu.append(btn)
+    }
+    addItem('', { text: '自动跟随', title: '自动跟随当前活跃会话' })
+    for (const s of availableSessions) addItem(s.sessionId, formatSessionOptionLabel(s))
     if (selectedSessionId && !availableSessions.some((s) => s.sessionId === selectedSessionId)) {
-      const opt = document.createElement('option')
-      opt.value = selectedSessionId
-      opt.textContent = selectedSessionId + '（未在列表）'
-      sessionSelect.append(opt)
+      addItem(selectedSessionId, currentSessionLabel())
     }
-    sessionSelect.value = selectedSessionId
+    renderSessionTrigger()
+  }
+
+  function toggleSessionMenu(): void {
+    if (sessionMenuOpen) {
+      closeSessionMenu()
+      return
+    }
+    renderSessionMenu()
+    sessionMenuOpen = true
+    sessionMenu.classList.remove('hidden')
   }
 
   const setSessions = (
@@ -671,19 +726,18 @@ export function createFloatingBar(
     availableSessions = [...available]
     selectedSessionId = selectedId || ''
     updateSiteLabel()
-    renderSessionSelect()
+    renderSessionMenu()
     setConnected(connectedState)
   }
 
-  sessionSelect.addEventListener('change', () => {
-    selectedSessionId = sessionSelect.value
-    updateSiteLabel()
-    setConnected(connectedState)
-    try {
-      callbacks.onBindSession(sessionSelect.value)
-    } catch {
-      // ignore
-    }
+  sessionTrigger.addEventListener('click', () => toggleSessionMenu())
+  // Close on outside press / Escape (listeners live on the shadow wrap and
+  // die with the host element on teardown).
+  wrap.addEventListener('pointerdown', (e: PointerEvent) => {
+    if (sessionMenuOpen && !sessionPicker.contains(e.target as Node)) closeSessionMenu()
+  })
+  wrap.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'Escape') closeSessionMenu()
   })
   sessionRefresh.addEventListener('click', () => {
     try {
@@ -692,7 +746,7 @@ export function createFloatingBar(
       // ignore
     }
   })
-  renderSessionSelect()
+  renderSessionMenu()
 
   // ---------------------------------------------------------------------
   // Initial placement

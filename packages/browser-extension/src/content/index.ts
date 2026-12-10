@@ -174,6 +174,10 @@ function bootstrapContentScript(): void {
       const filtered: ToolsListResult = {
         ...res.result,
         tools: filterToolsByGroups(res.result.tools ?? [], groups),
+        // PTC-mode callable signatures obey the same group switches.
+        ...(res.result.ptcCallableTools === undefined
+          ? {}
+          : { ptcCallableTools: filterToolsByGroups(res.result.ptcCallableTools, groups) }),
       }
       if (fill) {
         await adapter.fillPrompt(buildToolsSystemPrompt(filtered))

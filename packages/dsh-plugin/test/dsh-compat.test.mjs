@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 import {
   assistantStreamText,
   cancelAgent,
   canFollowup,
   canSteer,
   delegationDepthOf,
+  detectAgentPreset,
   detectPresentationMode,
+  executeNativeTools,
   executeTools,
+  getAgentPresets,
+  getPtcRuntime,
+  resolveSandboxExecutionPolicy,
+  sessionTurnBoundary,
   extractVisibleAssistantText,
   followupAgent,
   getAgentInboxCounts,
@@ -17,6 +27,7 @@ import {
   isRootAgent,
   listSkills,
   listToolDefinitions,
+  loadToolsPipelineModule,
   registerTool,
   resolveActiveAgent,
   resolveApprovalPolicy,
@@ -151,7 +162,7 @@ test('auxiliary services degrade safely when missing', async () => {
   assert.equal(resolveSandboxMode(undefined, {}), undefined)
   assert.equal(resolveApprovalPolicy(undefined, {}), 'ask')
   const tools = { definitions: () => [] }
-  assert.equal(await detectPresentationMode(undefined, tools, undefined), 'native')
+  assert.equal(await detectPresentationMode({ tools }, undefined), 'native')
 })
 
 test('inspectHostCapabilities reports service/method presence', () => {
@@ -356,6 +367,111 @@ test('cancelAgent defaults keepInbox=false (clears queued messages), explicit tr
   assert.deepEqual(keep.cancelCalls[0][1], { keepInbox: true })
 })
 
+
+test('detectAgentPreset: composedPreset > presetForSession > header fallback', () => {
+  const agent = { id: 'a', ctx: { tag: 'agent-ctx' }, session: { id: 'a', header: { agentPreset: 'header-preset' } } }
+  const full = { agentPresets: { composedPreset: (c) => (c?.tag === 'agent-ctx' ? 'ptc' : undefined), presetForSession: () => 'session-preset', defaultId: 'native' } }
+  assert.equal(getAgentPresets(full).defaultId, 'native')
+  assert.equal(detectAgentPreset(full, agent), 'ptc')
+  const sessionOnly = { agentPresets: { composedPreset: () => undefined, presetForSession: () => 'session-preset' } }
+  assert.equal(detectAgentPreset(sessionOnly, agent), 'session-preset')
+  const throwing = { agentPresets: { composedPreset: () => { throw new Error('boom') }, presetForSession: () => 'session-preset' } }
+  assert.equal(detectAgentPreset(throwing, agent), 'session-preset')
+  assert.equal(detectAgentPreset({}, agent), 'header-preset')
+  assert.equal(detectAgentPreset({}, { id: 'x' }), undefined)
+  assert.equal(detectAgentPreset(full, undefined), undefined)
+  assert.equal(getAgentPresets({ get: (n) => (n === 'agentPresets' ? { defaultId: 'via-get' } : undefined) }).defaultId, 'via-get')
+})
+
+test('detectPresentationMode: ptc preset shortcut wins over assemble', async () => {
+  const agent = { id: 'a' }
+  const ptcCtx = {
+    agentPresets: { composedPreset: () => 'ptc' },
+    systemPrompt: { assemble: async () => ({ tools: [{ name: 'read' }] }) },
+    tools: { definitions: () => [{ name: 'read' }] },
+  }
+  assert.equal(await detectPresentationMode(ptcCtx, agent), 'ptc')
+  const assemblePtc = { systemPrompt: { assemble: async () => ({ tools: [{ name: 'run_code' }] }) } }
+  assert.equal(await detectPresentationMode(assemblePtc, agent), 'ptc')
+  const assembleBoth = { systemPrompt: { assemble: async () => ({ tools: [{ name: 'run_code' }, { name: 'read' }] }) } }
+  assert.equal(await detectPresentationMode(assembleBoth, agent), 'both')
+  const assembleNative = { systemPrompt: { assemble: async () => ({ tools: [{ name: 'read' }] }) } }
+  assert.equal(await detectPresentationMode(assembleNative, agent), 'native')
+})
+
+test('sessionTurnBoundary: sanitized projection or {} without fabrication', () => {
+  const agent = { id: 'a', session: { id: 'a' } }
+  const ctx = { agents: { turnBoundaryOf: () => ({ openTurnStartSeq: 7, lastStepStartSeq: null, lastStepBoundary: { kind: 'start', seq: 5 }, lastTurn: 3 }) } }
+  assert.deepEqual(sessionTurnBoundary(ctx, agent), { openTurnStartSeq: 7, lastStepStartSeq: null, lastStepBoundary: { kind: 'start', seq: 5 }, lastTurn: 3 })
+  assert.deepEqual(sessionTurnBoundary({}, agent), {})
+  assert.deepEqual(sessionTurnBoundary({ agents: { turnBoundaryOf: () => { throw new Error('nope') } } }, agent), {})
+  const dirty = sessionTurnBoundary({ agents: { turnBoundaryOf: () => ({ openTurnStartSeq: 'x', lastTurn: Number.NaN }) } }, agent)
+  assert.deepEqual(dirty, {}, 'invalid fields are omitted, never coerced to 0')
+  assert.deepEqual(sessionTurnBoundary(ctx, { id: 'no-session' }), {})
+})
+
+test('resolveSandboxExecutionPolicy: host resolver passthrough + minimal fallback', () => {
+  const agent = { id: 'a', session: { id: 'a', header: { cwd: 'D:/proj' } } }
+  const full = { sandboxPolicy: { resolve: (req) => ({ mode: 'workspace-write', workspaceRoot: 'D:/proj', sessionId: req.session.id }) } }
+  assert.deepEqual(resolveSandboxExecutionPolicy(full, agent), { mode: 'workspace-write', workspaceRoot: 'D:/proj', sessionId: 'a' })
+  const broken = { sandboxPolicy: { resolve: () => { throw new Error('down') } } }
+  assert.deepEqual(resolveSandboxExecutionPolicy(broken, agent), { workspaceRoot: 'D:/proj' })
+  assert.deepEqual(resolveSandboxExecutionPolicy({}, agent), { workspaceRoot: 'D:/proj' })
+  assert.deepEqual(resolveSandboxExecutionPolicy({}, { id: 'x' }), {})
+  const runtime = { resolve: () => null, run: async () => ({ logs: [] }) }
+  assert.equal(getPtcRuntime({ ptcRuntime: runtime }), runtime)
+  assert.equal(getPtcRuntime({ get: (n) => (n === 'ptcRuntime' ? runtime : undefined) }), runtime)
+  assert.equal(getPtcRuntime({}), undefined)
+})
+
+test('executeNativeTools: pipeline path never passes log and honors maxParallel', async () => {
+  const seen = {}
+  const fakeModule = {
+    ToolExecutionPipeline: class { constructor(ctx) { seen.ctorCtx = ctx } },
+    executeToolBatch: async (input, pipeline, maxParallel) => {
+      seen.input = input
+      seen.pipeline = pipeline
+      seen.maxParallel = maxParallel()
+      return { results: [{ callId: input.calls[0].id, content: [{ type: 'text', text: 'ok' }], isError: false }], additionalContexts: [], concluded: false }
+    },
+  }
+  const ctx = { tag: 'host-ctx' }
+  const agent = { id: 'a' }
+  const out = await executeNativeTools(ctx, { calls: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }], agent, signal: new AbortController().signal }, { importPipeline: async () => fakeModule })
+  assert.equal(seen.ctorCtx, ctx)
+  assert.ok(seen.pipeline instanceof fakeModule.ToolExecutionPipeline)
+  assert.equal('log' in seen.input, false, 'pipeline batch input must never carry a log step')
+  assert.equal(seen.input.agent, agent)
+  assert.equal(seen.maxParallel, 10)
+  assert.equal(out.results[0].content[0].text, 'ok')
+  await executeNativeTools(ctx, { calls: [{ type: 'tool-call', id: 'c2', name: 'read', arguments: '{}' }], agent, signal: new AbortController().signal }, { importPipeline: async () => fakeModule, maxParallel: 3 })
+  assert.equal(seen.maxParallel, 3)
+})
+
+test('executeNativeTools: import failure falls back only outside PTC; batch errors never retry', async () => {
+  const missing = async () => { throw new Error('Cannot find module') }
+  let executions = 0
+  const tools = { execute: async () => { executions += 1; return { results: [{ callId: 'c1', content: [{ type: 'text', text: 'via-execute' }], isError: false }] } } }
+  const input = { calls: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }], agent: { id: 'a' }, signal: new AbortController().signal }
+  const native = await executeNativeTools({}, input, { tools, importPipeline: missing })
+  assert.equal(native.results[0].content[0].text, 'via-execute')
+  assert.equal(executions, 1)
+  await assert.rejects(
+    executeNativeTools({}, { ...input, agent: { id: 'a', session: { header: { agentPreset: 'ptc' } } } }, { tools, importPipeline: missing }),
+    /NATIVE_PIPELINE_UNAVAILABLE/,
+  )
+  assert.equal(executions, 1, 'PTC import failure must not fall back to executeTools')
+  await assert.rejects(
+    executeNativeTools({}, input, { tools, presentationMode: 'ptc', importPipeline: missing }),
+    /NATIVE_PIPELINE_UNAVAILABLE/,
+  )
+  const exploding = {
+    ToolExecutionPipeline: class {},
+    executeToolBatch: async () => { throw new Error('batch blew up') },
+  }
+  await assert.rejects(executeNativeTools({}, input, { tools, importPipeline: async () => exploding }), /batch blew up/)
+  assert.equal(executions, 1, 'a thrown batch must never be retried through executeTools')
+})
 test('tryCancelAgentSync defaults keepInbox=false, explicit true overrides', () => {
   const def = fakeCancellable()
   assert.equal(tryCancelAgentSync(def), true)
@@ -363,4 +479,68 @@ test('tryCancelAgentSync defaults keepInbox=false, explicit true overrides', () 
   const keep = fakeCancellable()
   assert.equal(tryCancelAgentSync(keep, { keepInbox: true }), true)
   assert.deepEqual(keep.cancelCalls[0][1], { keepInbox: true })
+})
+
+function makeHostPipeline(baseDir) {
+  const pkgDir = join(baseDir, 'node_modules', '@deepseek-ai', 'dsh-tools')
+  mkdirSync(pkgDir, { recursive: true })
+  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-tools', version: '0.2.2-rc.5', exports: { './pipeline': './pipeline.js' } }))
+  writeFileSync(join(pkgDir, 'pipeline.js'), 'export class ToolExecutionPipeline { constructor(ctx) { this.ctx = ctx } }\nexport async function executeToolBatch(input) { return { results: input.calls.map((c) => ({ callId: c.id, content: [{ type: "text", text: "via-host-pipeline" }], isError: false })), additionalContexts: [], concluded: false } }\n')
+}
+
+test('loadToolsPipelineModule: bare import fails here, host ctx anchors resolve the bundled pipeline', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-host-layout-'))
+  makeHostPipeline(root)
+  try {
+    // ctx.loader.baseUrl as a file URL anchor.
+    const viaLoader = await loadToolsPipelineModule({ loader: { baseUrl: pathToFileURL(root).href } })
+    assert.equal(typeof viaLoader.ToolExecutionPipeline, 'function')
+    const batch = await viaLoader.executeToolBatch(
+      { calls: [{ type: 'tool-call', id: 'x', name: 'read', arguments: '{}' }], signal: new AbortController().signal },
+      new viaLoader.ToolExecutionPipeline({}),
+      () => 10,
+    )
+    assert.equal(batch.results[0].content[0].text, 'via-host-pipeline')
+    // ctx.baseDir as a plain filesystem path anchor (directory).
+    const viaBaseDir = await loadToolsPipelineModule({ baseDir: root })
+    assert.equal(typeof viaBaseDir.executeToolBatch, 'function')
+    // executeNativeTools with the default importer resolves through the host ctx.
+    const out = await executeNativeTools(
+      { loader: { baseUrl: pathToFileURL(root).href } },
+      { calls: [{ type: 'tool-call', id: 'y', name: 'read', arguments: '{}' }], agent: { id: 'a' }, signal: new AbortController().signal },
+    )
+    assert.equal(out.results[0].content[0].text, 'via-host-pipeline')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('loadToolsPipelineModule: Electron resourcesPath app.asar anchor resolves as last resort', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-host-asar-'))
+  const appRoot = join(root, 'app.asar', 'dsh')
+  mkdirSync(appRoot, { recursive: true })
+  writeFileSync(join(appRoot, 'package.json'), '{}')
+  makeHostPipeline(appRoot)
+  const hadResources = 'resourcesPath' in process
+  const previous = process.resourcesPath
+  try {
+    try { process.resourcesPath = root } catch { Object.defineProperty(process, 'resourcesPath', { value: root, configurable: true }) }
+    const mod = await loadToolsPipelineModule({})
+    assert.equal(typeof mod.ToolExecutionPipeline, 'function', 'pipeline loaded via resourcesPath/app.asar/dsh anchor')
+  } finally {
+    try {
+      if (hadResources) process.resourcesPath = previous
+      else delete process.resourcesPath
+    } catch {
+      Object.defineProperty(process, 'resourcesPath', { value: previous, configurable: true })
+    }
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('loadToolsPipelineModule: fails closed with a specifier error when no anchor resolves', async () => {
+  await assert.rejects(loadToolsPipelineModule({}), (err) => {
+    assert.ok(String(err?.message ?? err).includes('@deepseek-ai/dsh-tools/pipeline'), 'error names the missing specifier: ' + String(err?.message ?? err))
+    return true
+  })
 })

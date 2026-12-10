@@ -4,11 +4,19 @@
  * host-capability diagnostics. Depends one-way on compat/agent + compat/types.
  */
 
+import { existsSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { SkillCatalogEntry } from '@dsh-web-agent/protocol'
 import type {
   AgentRegistryLike,
   DshAgent,
+  DshAgentPresetsService,
   DshApprovalService,
+  DshNativeToolBatchInput,
+  DshPtcRuntimeService,
+  DshSandboxExecutionPolicy,
   DshSandboxPolicyService,
   DshSessionEventLike,
   DshSessionTitleService,
@@ -20,6 +28,7 @@ import type {
   DshToolBatchEntry,
   DshToolDefinition,
   DshToolRegistration,
+  DshToolsPipelineModule,
   DshToolsService,
 } from './types.js'
 
@@ -228,16 +237,213 @@ export async function assembleToolNames(
   }
 }
 
+/** Agent-preset registry service (ctx.agentPresets), when the host exposes it. */
+export function getAgentPresets(ctx: unknown): DshAgentPresetsService | undefined {
+  return resolveService<DshAgentPresetsService>(ctx, 'agentPresets')
+}
+
+/**
+ * Preset composing one agent, feature-detected with graceful degradation:
+ * composedPreset(agent.ctx) -> presetForSession(agent.session) -> the frozen
+ * session-header preset (creation-time fallback only). Undefined when the
+ * host exposes none of them.
+ */
+export function detectAgentPreset(ctx: unknown, agent: DshAgent | undefined): string | undefined {
+  if (!agent) return undefined
+  const presets = getAgentPresets(ctx)
+  try {
+    const composed = presets?.composedPreset?.(agent.ctx)
+    if (typeof composed === 'string' && composed) return composed
+  } catch {
+    // fall through to the per-session selection
+  }
+  try {
+    const selected = presets?.presetForSession?.(agent.session)
+    if (typeof selected === 'string' && selected) return selected
+  } catch {
+    // fall through to the creation-time header value
+  }
+  const headerPreset = agent.session?.header?.agentPreset
+  return typeof headerPreset === 'string' && headerPreset ? headerPreset : undefined
+}
+
+/** PTC runtime service (ctx.ptcRuntime), when the host exposes it. */
+export function getPtcRuntime(ctx: unknown): DshPtcRuntimeService | undefined {
+  return resolveService<DshPtcRuntimeService>(ctx, 'ptcRuntime')
+}
+
+/**
+ * Resolved sandbox execution policy for one agent: the host sandboxPolicy
+ * resolver first ({ session } request), else a minimal policy carrying only
+ * the session workspace root. Never fabricates a mode.
+ */
+export function resolveSandboxExecutionPolicy(
+  ctx: unknown,
+  agent: DshAgent | undefined,
+): DshSandboxExecutionPolicy {
+  const service = resolveService<DshSandboxPolicyService>(ctx, 'sandboxPolicy')
+  try {
+    const resolved = service?.resolve?.({ session: agent?.session })
+    if (resolved && typeof resolved === 'object') return resolved
+  } catch {
+    // fall through to the minimal policy below
+  }
+  const workspaceRoot = agent?.session?.header?.cwd
+  return workspaceRoot !== undefined ? { workspaceRoot } : {}
+}
+
+const PIPELINE_SPECIFIER: string = '@deepseek-ai/dsh-tools/pipeline'
+
+/**
+ * Ordered host anchor candidates for resolving the host-bundled pipeline
+ * module. The plugin normally lives outside the host's node_modules tree
+ * (repo checkout), so a bare import only works when the host was installed
+ * next to it; otherwise resolution must be anchored at the host instead:
+ * Cordis loader/baseDir ctx hints first, then the running entry script,
+ * then the Electron resourcesPath app.asar fallback. Pure stdlib, each
+ * candidate best-effort (ctx proxies may throw on unknown properties).
+ */
+function collectPipelineAnchorFiles(ctx: unknown): string[] {
+  const anchors: string[] = []
+  const push = (value: unknown): void => {
+    try {
+      if (typeof value === 'string' && value) anchors.push(value)
+    } catch {
+      // hostile ctx getter: skip this candidate
+    }
+  }
+  try {
+    const rec = ctx as Record<string, any> | null | undefined
+    push(rec?.loader?.baseUrl)
+    push(rec?.root?.loader?.baseUrl)
+    push(rec?.baseDir)
+    push(rec?.root?.baseDir)
+  } catch {
+    // fall through to process anchors
+  }
+  push(process.argv[1])
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath
+  if (resourcesPath) anchors.push(join(resourcesPath, 'app.asar', 'dsh', 'package.json'))
+  return anchors
+}
+
+/** Normalize an anchor (path or file URL, file or directory) to a createRequire base URL. */
+function pipelineAnchorUrl(anchor: string): URL {
+  const href = anchor.startsWith('file:') ? anchor : pathToFileURL(anchor).href
+  try {
+    const filePath = fileURLToPath(href)
+    if (existsSync(filePath) && statSync(filePath).isDirectory()) {
+      return pathToFileURL(join(filePath, '__dsh_pipeline_anchor__.js'))
+    }
+  } catch {
+    // keep the literal URL form as the require base
+  }
+  return new URL(href)
+}
+
+/**
+ * Lazily import the host native tools pipeline (never statically resolved).
+ * Tries the bare specifier first (host-installed layouts), then resolves
+ * through createRequire anchored at each host candidate and imports the
+ * resolved file URL. Fails closed with the last resolution error when no
+ * anchor can locate the host module.
+ */
+export async function loadToolsPipelineModule(ctx?: unknown): Promise<DshToolsPipelineModule> {
+  const specifier: string = PIPELINE_SPECIFIER
+  try {
+    return (await import(specifier)) as DshToolsPipelineModule
+  } catch (bareError) {
+    let lastError: unknown = bareError
+    for (const anchor of collectPipelineAnchorFiles(ctx)) {
+      try {
+        const req = createRequire(pipelineAnchorUrl(anchor))
+        const resolved = req.resolve(specifier)
+        return (await import(pathToFileURL(resolved).href)) as DshToolsPipelineModule
+      } catch (err) {
+        lastError = err
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError))
+  }
+}
+
+export interface ExecuteNativeToolsOptions {
+  /** Explicit tools service for the non-PTC executeTools fallback. */
+  readonly tools?: DshToolsService
+  /** Resolved tool set forwarded to the pipeline batch input. */
+  readonly toolSet?: unknown
+  /** Concurrency reader handed to executeToolBatch (default 10). */
+  readonly maxParallel?: number
+  /** Known presentation mode; skips preset re-detection for the fallback gate. */
+  readonly presentationMode?: 'native' | 'ptc' | 'both'
+  /** Injectable pipeline importer (tests / alternate host layouts). */
+  readonly importPipeline?: () => Promise<DshToolsPipelineModule>
+}
+
+/**
+ * Execute native tool calls through the host tools pipeline
+ * (new ToolExecutionPipeline(ctx) + executeToolBatch) WITHOUT a log step:
+ * zero session-log writes, safe outside an open model turn (the pipeline's
+ * documented agentless path). If the pipeline module cannot be loaded and
+ * the session is not PTC, falls back to ctx.tools.execute; in PTC mode a
+ * missing pipeline is a hard error instead of a silent transport swap.
+ * A failure thrown by executeToolBatch itself always propagates (retrying
+ * through executeTools could double-execute side effects).
+ */
+export async function executeNativeTools(
+  ctx: unknown,
+  input: DshNativeToolBatchInput,
+  options: ExecuteNativeToolsOptions = {},
+): Promise<{ readonly results: readonly DshToolBatchEntry[] }> {
+  const maxParallel = options.maxParallel !== undefined && Number.isInteger(options.maxParallel) && options.maxParallel > 0
+    ? options.maxParallel
+    : 10
+  let pipelineModule: DshToolsPipelineModule
+  let pipeline: unknown
+  try {
+    pipelineModule = await (options.importPipeline ?? (() => loadToolsPipelineModule(ctx)))()
+    pipeline = new pipelineModule.ToolExecutionPipeline(ctx)
+  } catch (err) {
+    const isPtc = options.presentationMode !== undefined
+      ? options.presentationMode === 'ptc'
+      : detectAgentPreset(ctx, input.agent) === 'ptc'
+    if (!isPtc) {
+      const tools = options.tools ?? resolveService<DshToolsService>(ctx, 'tools')
+      if (tools) return await executeTools(tools, input)
+    }
+    throw new Error(
+      'NATIVE_PIPELINE_UNAVAILABLE: cannot load the host tools pipeline ('
+      + PIPELINE_SPECIFIER + '): ' + (err instanceof Error ? err.message : String(err)),
+    )
+  }
+  const batch = await pipelineModule.executeToolBatch(
+    {
+      calls: input.calls,
+      ...(input.agent === undefined ? {} : { agent: input.agent }),
+      signal: input.signal,
+      ...(options.toolSet === undefined ? {} : { toolSet: options.toolSet }),
+    },
+    pipeline,
+    () => maxParallel,
+  )
+  return { results: batch.results }
+}
+
 export async function detectPresentationMode(
-  service: DshSystemPromptService | undefined,
-  tools: DshToolsService,
+  ctx: unknown,
   agent: DshAgent | undefined,
 ): Promise<'native' | 'ptc' | 'both'> {
+  // A ptc-composed preset is authoritative: the web frontend must switch to
+  // the dsh_ptc transport instead of top-level native tools.
+  if (detectAgentPreset(ctx, agent) === 'ptc') return 'ptc'
+  const service = resolveService<DshSystemPromptService>(ctx, 'systemPrompt')
   const names = await assembleToolNames(service, agent)
   if (names) {
     if (names.includes('run_code')) return names.length === 1 ? 'ptc' : 'both'
     return 'native'
   }
+  const tools = resolveService<DshToolsService>(ctx, 'tools')
+  if (!tools) return 'native'
   try {
     const defs = listToolDefinitions(tools, agent)
     return defs.some((def) => def.name === 'run_code') ? 'ptc' : 'native'

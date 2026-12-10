@@ -1347,3 +1347,157 @@ test('bridge dispose triggers cancelDelegate for in-flight sync delegate', async
     await harness.cleanup()
   }
 })
+
+// ---------------------------------------------------------------------------
+// PTC mode: dsh_ptc transport, ptcCallableTools, live session status
+// ---------------------------------------------------------------------------
+
+function fakePtcRuntime() {
+  return {
+    timeout: { defaultMs: 60000, maxMs: 300000 },
+    resolve: (req) => ({ ...req, cwd: req.cwd ?? 'D:/proj', timeoutMs: req.timeoutMs ?? 60000 }),
+    run: async () => ({ logs: ['ran'], value: 'ptc-ok' }),
+  }
+}
+
+async function registerAndList(ext, tabId) {
+  await ext.sendReq('tab.register', { tab: tabInfo(tabId) })
+  return ext.sendReq('tools.list', { siteId: 'gemini', tabId })
+}
+
+test('PTC mode: tools.list exposes only dsh_ptc + builtins and returns ptcCallableTools', async () => {
+  const harness = createHarness(
+    { allowTools: ['read', 'grep', 'dsh_ptc'] },
+    undefined,
+    { agentPresets: { composedPreset: () => 'ptc' }, ptcRuntime: fakePtcRuntime() },
+  )
+  const { host, port, token } = await harness.service.gateway.start()
+  try {
+    const ext = await connectMockExtension('ws://' + host + ':' + port, token, { clientId: 'client-ptc' })
+    const listed = await registerAndList(ext, 51)
+    const names = listed.tools.map((t) => t.name)
+    assert.ok(names.includes('dsh_ptc'), 'dsh_ptc must be exposed top-level in PTC mode')
+    assert.ok(!names.includes('read'), 'native tools must not be exposed top-level in PTC mode')
+    assert.ok(!names.includes('run_code'))
+    assert.deepEqual((listed.ptcCallableTools ?? []).map((t) => t.name).sort(), ['grep', 'read'])
+    assert.equal(listed.runtimeContext.agentPreset, 'ptc')
+    assert.equal(listed.runtimeContext.sessionStatus, 'idle')
+    const ran = await ext.sendReq('tools.call', { callId: 'ptc-1', name: 'dsh_ptc', args: { code: 'return 1' }, siteId: 'gemini', tabId: 51 })
+    assert.equal(ran.isError, false)
+    assert.ok(ran.content.includes('ptc-ok'))
+    const evil = await ext.sendReq('tools.call', { callId: 'ptc-2', name: 'run_code', args: { code: 'return 1' }, siteId: 'gemini', tabId: 51 })
+    assert.equal(evil.isError, true, 'run_code stays hard-rejected in PTC mode')
+    assert.ok(evil.content.includes('cannot be called directly'))
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+test('native mode: no dsh_ptc / ptcCallableTools; runtimeContext carries live sessionStatus', async () => {
+  const harness = createHarness({ allowTools: ['read', 'dsh_ptc'] })
+  const { host, port, token } = await harness.service.gateway.start()
+  try {
+    const ext = await connectMockExtension('ws://' + host + ':' + port, token, { clientId: 'client-native' })
+    const listed = await registerAndList(ext, 52)
+    const names = listed.tools.map((t) => t.name)
+    assert.ok(names.includes('read'))
+    assert.ok(!names.includes('dsh_ptc'), 'dsh_ptc must stay hidden without a PTC runtime/preset')
+    assert.equal(listed.ptcCallableTools, undefined)
+    assert.equal(listed.runtimeContext.sessionStatus, 'idle')
+    assert.equal(listed.runtimeContext.agentPreset, undefined)
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+test('dsh_delegate_status without job_id inspects the bound session live status', async () => {
+  const harness = createHarness({ allowTools: ['read', 'dsh_delegate', 'dsh_delegate_status'] })
+  const { host, port, token } = await harness.service.gateway.start()
+  try {
+    const ext = await connectMockExtension('ws://' + host + ':' + port, token, { clientId: 'client-live' })
+    await ext.sendReq('tab.register', { tab: tabInfo(53) })
+    const res = await ext.sendReq('tools.call', { callId: 'live-1', name: 'dsh_delegate_status', args: {}, siteId: 'gemini', tabId: 53 })
+    assert.equal(res.isError, false)
+    const snap = JSON.parse(res.content)
+    assert.equal(snap.status, 'idle')
+    assert.equal(snap.sessionId, 'agent-1')
+    assert.equal(snap.openTurn, false)
+    const unknown = await ext.sendReq('tools.call', { callId: 'live-2', name: 'dsh_delegate_status', args: { job_id: 'job-nope' }, siteId: 'gemini', tabId: 53 })
+    assert.equal(unknown.isError, true, 'an explicit unknown job_id still errors')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+test('dsh_delegate_status without job_id waits for the bound session to go idle', async () => {
+  const busyAgent = {
+    id: 'agent-1',
+    status: 'running',
+    session: { id: 'agent-1', header: { cwd: 'D:/proj' } },
+    whenIdle: () => new Promise((r) => setTimeout(() => { busyAgent.status = 'idle'; r() }, 60)),
+  }
+  const harness = createHarness(
+    { allowTools: ['read', 'dsh_delegate', 'dsh_delegate_status'] },
+    undefined,
+    { agent: busyAgent },
+  )
+  const { host, port, token } = await harness.service.gateway.start()
+  try {
+    const ext = await connectMockExtension('ws://' + host + ':' + port, token, { clientId: 'client-wait' })
+    await ext.sendReq('tab.register', { tab: tabInfo(54) })
+    const startedAt = Date.now()
+    const res = await ext.sendReq('tools.call', { callId: 'wait-1', name: 'dsh_delegate_status', args: { wait_ms: 5000 }, siteId: 'gemini', tabId: 54 })
+    assert.equal(res.isError, false)
+    const snap = JSON.parse(res.content)
+    assert.equal(snap.status, 'idle', 'wait_ms must block until the session goes idle')
+    assert.ok(Date.now() - startedAt >= 40, 'the call actually waited for the running turn')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+test('dsh_ptc rejects empty code and honors abort signal', async () => {
+  let runCount = 0
+  const runtime = {
+    timeout: { defaultMs: 60000, maxMs: 300000 },
+    resolve: (req) => ({ ...req, cwd: req.cwd ?? 'D:/proj', timeoutMs: req.timeoutMs ?? 60000 }),
+    run: async (spec) => {
+      runCount += 1
+      await new Promise((r) => setTimeout(r, 10))
+      if (spec.signal?.aborted) return { logs: [], error: { kind: 'abort', message: 'aborted by caller' } }
+      return { logs: [], value: 'ptc-ok' }
+    },
+  }
+  const harness = createHarness(
+    { allowTools: ['read', 'dsh_ptc'] },
+    undefined,
+    { agentPresets: { composedPreset: () => 'ptc' }, ptcRuntime: runtime },
+  )
+  const { host, port, token } = await harness.service.gateway.start()
+  try {
+    const ext = await connectMockExtension('ws://' + host + ':' + port, token, { clientId: 'client-ptc-edge' })
+    await ext.sendReq('tab.register', { tab: tabInfo(55) })
+    const empty = await ext.sendReq('tools.call', { callId: 'ptc-empty', name: 'dsh_ptc', args: { code: '   ' }, siteId: 'gemini', tabId: 55 })
+    assert.equal(empty.isError, true)
+    assert.ok(empty.content.includes('non-empty string "code"'), 'empty code rejected before any runtime call: ' + empty.content)
+    assert.equal(runCount, 0, 'runtime must not run for empty code')
+    const missing = await ext.sendReq('tools.call', { callId: 'ptc-missing', name: 'dsh_ptc', args: {}, siteId: 'gemini', tabId: 55 })
+    assert.equal(missing.isError, true)
+    assert.equal(runCount, 0)
+    const running = ext.sendReq('tools.call', { callId: 'ptc-abort', name: 'dsh_ptc', args: { code: 'return 1' }, siteId: 'gemini', tabId: 55 })
+    await sleep(2)
+    // Abort via tools.abort while the program is in flight.
+    const abortRes = await ext.sendReq('tools.abort', { callId: 'ptc-abort', siteId: 'gemini', tabId: 55 })
+    assert.equal(abortRes.aborted, true)
+    const ran = await running
+    assert.ok(runCount >= 1, 'runtime started before abort')
+    assert.ok(ran.isError === true || ran.content.includes('abort') || ran.content.includes('ptc-ok'), 'aborted call settles as error or aborted program result, never hangs: ' + ran.content)
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})

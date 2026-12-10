@@ -190,6 +190,12 @@ export interface DshToolBatchEntry {
 
 export interface DshToolsService {
   register?(tool: DshToolRegistration): () => void
+  /**
+   * Resolve the conditional tool set for one agent run (host dsh-tools
+   * ResolvedToolSet; opaque here, forwarded to the pipeline batch input so
+   * 'when'-gated tools resolve inside ToolExecutionPipeline).
+   */
+  resolve?(request: { readonly agent?: DshAgent; readonly signal?: AbortSignal }): unknown
   /** Real DSH capability listing (scope = Agent or preset). */
   definitions?(scope?: unknown): readonly DshToolDefinition[]
   /** Real DSH model-facing schema projection. */
@@ -253,9 +259,19 @@ export interface DshSkillsService {
   get(name: string, options?: DshSkillLookupOptions): Promise<DshSkillDefinition | undefined>
 }
 
+/**
+ * Resolved sandbox authority for one execution (host dsh-sandbox
+ * SandboxExecutionPolicy). The host resolver always supplies mode and
+ * workspaceRoot; they stay optional here so older-host / fake resolutions
+ * degrade without fabricating values.
+ */
 export interface DshSandboxExecutionPolicy {
   readonly mode?: string
   readonly workspaceRoot?: string
+  /** Extra writable roots beyond workspaceRoot (absent = none). */
+  readonly additionalWritableRoots?: readonly string[]
+  /** Owning session id, when the call is session-scoped. */
+  readonly sessionId?: string
 }
 
 export interface DshSandboxPolicyService {
@@ -279,6 +295,33 @@ export interface AgentRegistryLike {
   list?(): readonly DshAgent[]
   roots?(): readonly DshAgent[]
   get?(sessionId: string): DshAgent | undefined
+  /** rc.5 (0.2.2-rc.5 dsh-agent): read-only turn-boundary projection of a session. */
+  turnBoundaryOf?(session: DshAgent['session']): DshTurnBoundaryProjection | undefined
+}
+
+/**
+ * Turn-boundary projection of a session (host dsh-agent TurnBoundaryProjection,
+ * folded from turn/step boundary events). openTurnStartSeq is null between
+ * turns; lastTurn is the most recent turn/start number (0 before the first).
+ */
+export interface DshTurnBoundaryProjection {
+  readonly openTurnStartSeq?: number | null
+  readonly lastStepStartSeq?: number | null
+  readonly lastStepBoundary?: { readonly kind: 'start' | 'end'; readonly seq: number } | null
+  readonly lastTurn?: number
+}
+
+/**
+ * Agent-preset registry service (host dsh-agent-preset-registry, registered
+ * as ctx.agentPresets). defaultId is a getter on the host service.
+ * composedPreset(ctx) resolves the preset of a live Agent context;
+ * presetForSession(session) reads the committed per-session selection
+ * (null when none was ever selected).
+ */
+export interface DshAgentPresetsService {
+  readonly defaultId?: string
+  composedPreset?(ctx: unknown): string | undefined
+  presetForSession?(session: unknown): string | null | undefined
 }
 
 /** Start-request shape handed to a DSH subagent provider (e.g. web-ai). */
@@ -320,5 +363,117 @@ export interface DshSubagentProvider {
   }
   readonly inheritsParentContext: boolean
   start(request: DshSubagentStartRequest): Promise<DshSubagentRun>
+}
+
+/** Lossless JSON value transferable across the PTC runtime seam (host dsh-ptc-runtime). */
+export type DshPtcJsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly DshPtcJsonValue[]
+  | { readonly [key: string]: DshPtcJsonValue }
+
+/** One host-side function exposed to a PTC program (args/results are lossless JSON). */
+export type DshPtcBindingFunction = (args: unknown) => Promise<DshPtcJsonValue>
+
+/** Program-visible typed rejection contract for one binding namespace. */
+export interface DshPtcBindingErrorClass {
+  readonly name: string
+  readonly memberNameProperty: string
+}
+
+/** A named group of binding functions exposed to the program as one global object. */
+export interface DshPtcBindingNamespace {
+  readonly global: string
+  readonly functions: Record<string, DshPtcBindingFunction>
+  readonly errorClass?: DshPtcBindingErrorClass
+}
+
+/** Caller inputs for one PTC program (host dsh-ptc-runtime PtcRunRequest). */
+export interface DshPtcRunRequest {
+  readonly program: string
+  /** Object-identity state owner; omit for a fresh one-shot environment. */
+  readonly stateOwner?: object
+  readonly bindings: readonly DshPtcBindingNamespace[]
+  readonly cwd?: string
+  readonly timeoutMs?: number | null
+  readonly sandboxPolicy?: DshSandboxExecutionPolicy
+  readonly signal?: AbortSignal
+}
+
+/** Fully resolved PTC execution inputs (host PtcRunSpec). */
+export interface DshPtcRunSpec extends Omit<DshPtcRunRequest, 'timeoutMs'> {
+  readonly cwd: string
+  readonly timeoutMs: number | null
+}
+
+/** Why a PTC run failed; reported as a result field, never a rejection. */
+export interface DshPtcRunFailure {
+  readonly kind:
+    | 'exception'
+    | 'timeout'
+    | 'abort'
+    | 'worker-exit'
+    | 'invalid-output'
+    | 'output-limit'
+    | 'protocol'
+    | 'sandbox-unavailable'
+  readonly message: string
+}
+
+/** File confinement applied to a PTC run, when the provider enforces it. */
+export interface DshPtcRunSandbox {
+  readonly mode: string
+  readonly denied: boolean
+  readonly enforcement?: unknown
+}
+
+/** Outcome of one PTC run (host dsh-ptc-runtime PtcRunResult). */
+export interface DshPtcRunResult {
+  readonly sandbox?: DshPtcRunSandbox
+  readonly value?: DshPtcJsonValue
+  readonly logs: readonly string[]
+  readonly error?: DshPtcRunFailure
+}
+
+/**
+ * PTC runtime service (host dsh-ptc-runtime, registered as ctx.ptcRuntime).
+ * resolve() validates/supplies cwd, deadline and authority; run() executes
+ * and reports program failure through the result, not by rejecting.
+ */
+export interface DshPtcRuntimeService {
+  readonly timeout?: { readonly defaultMs: number; readonly maxMs: number }
+  readonly programFormat?: string
+  readonly retainsState?: boolean
+  resolve(request: DshPtcRunRequest): DshPtcRunSpec | Promise<DshPtcRunSpec>
+  run(spec: DshPtcRunSpec): Promise<DshPtcRunResult>
+  release?(owner: object): Promise<void>
+}
+
+/** Batch input for the host native tools pipeline (host dsh-tools ToolBatchInput subset). */
+export interface DshNativeToolBatchInput {
+  readonly calls: readonly {
+    readonly type: 'tool-call'
+    readonly id: string
+    readonly name: string
+    readonly arguments: string
+  }[]
+  readonly agent?: DshAgent
+  readonly signal: AbortSignal
+  readonly toolSet?: unknown
+}
+
+/**
+ * Lazy-loaded host tools pipeline module (host '@deepseek-ai/dsh-tools/pipeline').
+ * Kept structural: the bridge reaches it only through compat executeNativeTools.
+ */
+export interface DshToolsPipelineModule {
+  readonly ToolExecutionPipeline: new (ctx: unknown, source?: unknown) => unknown
+  executeToolBatch(
+    input: DshNativeToolBatchInput,
+    pipeline: unknown,
+    maxParallel: () => number,
+  ): Promise<{ readonly results: readonly DshToolBatchEntry[] }>
 }
 

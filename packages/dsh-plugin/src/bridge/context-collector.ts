@@ -11,8 +11,9 @@ import type {
   RuntimeContextInfo,
   SkillCatalogEntry,
 } from '@dsh-web-agent/protocol'
-import { sessionCwd, sessionIdOf } from '../compat/agent.js'
+import { agentStatus, sessionCwd, sessionIdOf, sessionTurnBoundary } from '../compat/agent.js'
 import {
+  detectAgentPreset,
   detectPresentationMode as compatDetectPresentationMode,
   getSkillDefinition,
   listSkills,
@@ -20,7 +21,9 @@ import {
   resolveSandboxMode,
 } from '../compat/services.js'
 import type {
+  AgentRegistryLike,
   DshAgent,
+  DshAgentPresetsService,
   DshApprovalService,
   DshSandboxPolicyService,
   DshSkillDefinition,
@@ -145,15 +148,30 @@ export interface ContextCollectorOptions {
   readonly sandboxPolicy?: DshSandboxPolicyService
   readonly approval?: DshApprovalService
   readonly systemPrompt?: DshSystemPromptService
+  /** Host context for preset / turn-boundary / presentation detection (ctx.agentPresets, ctx.agents, ...). */
+  readonly hostContext?: unknown
+  /** Explicit agent-preset service override when no host context is supplied. */
+  readonly agentPresets?: DshAgentPresetsService
+  /** Explicit agents registry override (turn-boundary projection source). */
+  readonly agents?: AgentRegistryLike
 }
 
 export function createContextCollector(options: ContextCollectorOptions) {
   const tools = options.tools
   const snapshots = new Map<string, ContextSnapshot>()
+  // Compat detection context: the live host ctx when supplied; otherwise a
+  // synthesized plain record from the explicit service options (same
+  // direct-property | ctx.get resolution semantics).
+  const compatCtx: unknown = options.hostContext ?? {
+    ...(options.systemPrompt === undefined ? {} : { systemPrompt: options.systemPrompt }),
+    tools,
+    ...(options.agentPresets === undefined ? {} : { agentPresets: options.agentPresets }),
+    ...(options.agents === undefined ? {} : { agents: options.agents }),
+  }
   const detectPresentationMode = async (
     agent: DshAgent | undefined,
   ): Promise<'native' | 'ptc' | 'both'> => {
-    return await compatDetectPresentationMode(options.systemPrompt, tools, agent)
+    return await compatDetectPresentationMode(compatCtx, agent)
   }
 
   const collectSnapshot = async (agent: DshAgent | undefined): Promise<ContextSnapshot> => {
@@ -184,12 +202,18 @@ export function createContextCollector(options: ContextCollectorOptions) {
       projectInstructions = undefined
     }
     const sessionId = agent ? sessionIdOf(agent) : undefined
+    const agentPreset = agent ? detectAgentPreset(compatCtx, agent) : undefined
+    const liveStatus = agent ? agentStatus(agent) : undefined
+    const boundary = agent ? sessionTurnBoundary(compatCtx, agent) : {}
     const runtimeContext: RuntimeContextInfo = {
       ...(sessionId === undefined ? {} : { sessionId }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(sandboxMode === undefined ? {} : { sandboxMode }),
       ...(approvalPolicy === undefined ? {} : { approvalPolicy }),
       presentationMode,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      ...(liveStatus === undefined ? {} : { sessionStatus: liveStatus }),
+      ...(boundary.lastTurn === undefined ? {} : { sessionLastTurn: boundary.lastTurn }),
     }
     const fingerprint = JSON.stringify({
       runtimeContext,
@@ -220,6 +244,8 @@ export function createContextCollector(options: ContextCollectorOptions) {
     if (p.sandboxMode !== n.sandboxMode) lines.push('sandboxMode: ' + String(p.sandboxMode ?? '-') + ' -> ' + String(n.sandboxMode ?? '-'))
     if (p.approvalPolicy !== n.approvalPolicy) lines.push('approvalPolicy: ' + String(p.approvalPolicy ?? '-') + ' -> ' + String(n.approvalPolicy ?? '-'))
     if (p.presentationMode !== n.presentationMode) lines.push('presentationMode: ' + String(p.presentationMode ?? '-') + ' -> ' + String(n.presentationMode ?? '-'))
+    if (p.agentPreset !== n.agentPreset) lines.push('agentPreset: ' + String(p.agentPreset ?? '-') + ' -> ' + String(n.agentPreset ?? '-'))
+    if (p.sessionStatus !== n.sessionStatus) lines.push('sessionStatus: ' + String(p.sessionStatus ?? '-') + ' -> ' + String(n.sessionStatus ?? '-'))
     const prevNames = new Set(prev.skills.map((skill) => skill.name))
     const nextNames = new Set(next.skills.map((skill) => skill.name))
     const added = [...nextNames].filter((name) => !prevNames.has(name))

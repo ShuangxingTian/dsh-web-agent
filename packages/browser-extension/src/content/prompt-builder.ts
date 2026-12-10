@@ -128,6 +128,9 @@ function runtimeContextLines(context: RuntimeContextInfo | undefined): string[] 
   if (context.cwd) lines.push('- 工作目录 (cwd)：' + context.cwd)
   if (context.sandboxMode) lines.push('- 文件沙箱策略 (sandboxMode)：' + context.sandboxMode)
   if (context.approvalPolicy) lines.push('- 审批策略 (approvalPolicy)：' + context.approvalPolicy)
+  if (context.agentPreset) lines.push('- Agent 预设 (agentPreset)：' + context.agentPreset)
+  if (context.sessionStatus) lines.push('- 会话状态 (sessionStatus)：' + context.sessionStatus)
+  if (context.sessionLastTurn !== undefined) lines.push('- 最近回合 (sessionLastTurn)：' + context.sessionLastTurn)
   return lines
 }
 
@@ -163,6 +166,8 @@ export function buildToolsSystemPrompt(
   const hasDelegateCancel = hasTool('dsh_delegate_cancel')
   const hasAttach = hasTool('dsh_attach_file')
   const hasGetSkill = hasTool('dsh_get_skill')
+  const hasPtc = hasTool('dsh_ptc')
+  const ptcCallableTools = result.ptcCallableTools ?? []
 
   const lines: string[] = []
 
@@ -172,15 +177,28 @@ export function buildToolsSystemPrompt(
   lines.push('调用本地工具时，只输出 ```json 块（同轮不要夹带问句或说明）：')
   lines.push('{"dsh_action":"call","name":"tool_name","purpose":"简短原因","arguments":{}}')
   lines.push('- 一轮可包含一个或多个调用块；不要臆造未列出的工具。')
-  if (hasNative && hasDelegate) {
-    lines.push('- 单步操作可直接调用下方列出的原生工具（如 read / write / edit / glob / grep、terminal_* 等）。')
-    lines.push('- 多步 / 复杂 / 长耗时任务用 dsh_delegate 委派给 DSH 主模型；若某工具分组被禁用或调用被权限拦截，也可改走 dsh_delegate。')
-  } else if (hasNative) {
-    lines.push('- 单步操作可直接调用下方列出的原生工具（如 read / write / edit / glob / grep、terminal_* 等）。')
-  } else if (hasDelegate) {
+  if (!hasNative && hasPtc) {
+    lines.push('- PTC 模式：原生工具不在顶层暴露；多步确定性批处理用 dsh_ptc 在 DSH 内一次完成（0 DSH token、零污染历史），不要直接调用 read / write / edit / terminal_*。')
+  } else if (!hasNative && hasDelegate) {
     lines.push('- 当前仅注入桥内置工具（PTC 模式或原生工具分组关闭）：本地文件 / 终端 / LSP / MCP 等任务统一通过 dsh_delegate 委派给 DSH 执行，不要直接调用 read / write / edit / terminal_*。')
-  } else {
+  } else if (!hasNative) {
     lines.push('- 当前仅注入桥内置工具，没有可直接执行文件 / 终端任务的工具。')
+  }
+  // Routing ladder: single-step native -> deterministic batch via dsh_ptc ->
+  // reasoning / continuous work via session delegate -> parallel side tasks
+  // via isolated delegate. Each rung renders only when its tool is injected.
+  if (hasNative) {
+    lines.push('- 单步操作可直接调用下方列出的原生工具（如 read / write / edit / glob / grep、terminal_* 等）。')
+  }
+  if (hasPtc) {
+    lines.push('- 多步确定性批处理 → dsh_ptc（PTC 模式，0 DSH token、零污染历史）：按下方 tools.* 签名编写程序，在 DSH 内一次执行多步确定性调用。')
+  }
+  if (hasDelegate) {
+    lines.push('- 多步 / 复杂 / 长耗时任务用 dsh_delegate(mode: "session")（默认首选）：需要推理或连续开发且复用主会话仓库上下文时走它。')
+    lines.push('- 多路并发或独立支线 → dsh_delegate(mode: "isolated")：并行、独立或防污染任务专用。')
+  }
+  if (hasNative && hasDelegate) {
+    lines.push('- 若某工具分组被禁用或调用被权限拦截，也可改走 dsh_delegate。')
   }
   if (hasAttach) {
     lines.push('- 要让网页端查看本地图片/截图，用 dsh_attach_file 直接附加到当前对话。')
@@ -214,6 +232,12 @@ export function buildToolsSystemPrompt(
     lines.push('（无）')
   }
 
+  if (hasPtc && ptcCallableTools.length > 0) {
+    lines.push('')
+    lines.push('### dsh_ptc 内可调用的 tools.*')
+    for (const tool of ptcCallableTools) lines.push(formatCompactToolSignature(tool))
+  }
+
   const capabilityNotes: string[] = []
   if (hasDelegate) {
     capabilityNotes.push('- dsh_delegate：委派任务给 DSH 主模型执行。')
@@ -222,6 +246,7 @@ export function buildToolsSystemPrompt(
     capabilityNotes.push('  · on_busy（仅 session 且会话正忙时）：默认 "reject" 返回 SESSION_BUSY；"steer" 直接插话到当前运行轮次纠偏；"queue" 排入下一轮自动接续（二者立即返回结构化结果，无独立 jobId）。')
     capabilityNotes.push('  · context：传 2–5 行增量简报（两次委派之间新增的决策、观察或文件改动），避免信息断层。')
     if (hasDelegateStatus) {
+      capabilityNotes.push('  · 主会话状态先行：调用 dsh_delegate(mode: "session") 前可先用 dsh_delegate_status()（省略 job_id）查询绑定主会话状态；空闲直接发，忙碌时用 wait_ms 等待空闲、on_busy: "steer" 纠偏、on_busy: "queue" 接续下轮、dsh_delegate_cancel 中止，或改用 mode: "isolated"。')
       capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤60000) 轮询，running 时含 elapsedMs 与进度字段（stepCount / lastTool / lastStep / inbox），完成时返回 running / completed / failed / cancelled 及结果。')
     }
   }

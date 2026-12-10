@@ -9,6 +9,8 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r build && node --check packages/dsh-plugin/dist/client.js && node --test packages/dsh-plugin/test/*.test.mjs && node --test packages/browser-extension/test/*.test.mjs",
+    "verify": "pnpm -r typecheck && pnpm test",
     "clean": "pnpm -r clean"
   }
 }

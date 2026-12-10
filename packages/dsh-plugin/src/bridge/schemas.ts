@@ -13,12 +13,13 @@ export const DSH_DELEGATE_STATUS_TOOL_NAME = 'dsh_delegate_status'
 export const DSH_DELEGATE_CANCEL_TOOL_NAME = 'dsh_delegate_cancel'
 export const DSH_GET_SKILL_TOOL_NAME = 'dsh_get_skill'
 export const DSH_ATTACH_FILE_TOOL_NAME = 'dsh_attach_file'
+export const DSH_PTC_TOOL_NAME = 'dsh_ptc'
 export const RUN_CODE_TOOL_NAME = 'run_code'
 
 export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
   name: DSH_DELEGATE_TOOL_NAME,
   description:
-    'Delegate a task to DSH. mode="session" (default) continues the bound session via followup; mode="isolated" derives a clean one-shot child Agent from the bound session cwd/permissions/skills, runs it, returns the final text and releases it without polluting the main session.',
+    'Delegate a task to DSH. mode="session" (default, preferred for continuous development) continues the bound session via followup and reuses its repository context, prior decisions and tool state across rounds. mode="isolated" derives a clean one-shot child Agent from the bound session cwd/permissions/skills, runs it, returns the final text and releases it; use isolated only for parallel, independent or anti-pollution side tasks, not as the default.',
   parameters: {
     type: 'object',
     properties: {
@@ -35,7 +36,7 @@ export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
         type: 'string',
         enum: ['session', 'isolated'],
         description:
-          'session (default): continue the bound session (multi-round edits). isolated: run a clean one-shot child Agent with zero pollution to the main session (read-only research / triage / build+test).',
+          'session (default, preferred): continue the bound session with its repository context across rounds (continuous development). isolated: clean one-shot child Agent with zero pollution to the main session; only for parallel / independent / anti-pollution side tasks (read-only research / triage).',
       },
       async: {
         type: 'boolean',
@@ -54,16 +55,42 @@ export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
 }
 
 export const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
-  name: 'dsh_delegate_status',
+  name: DSH_DELEGATE_STATUS_TOOL_NAME,
   description:
-    'Poll an async dsh_delegate job by job_id; optional wait_ms (max 60000) blocks until it finishes. Returns status, elapsedMs, and the full result once completed.',
+    'Poll an async dsh_delegate job by job_id; optional wait_ms (max 60000) blocks until it finishes. Returns status, elapsedMs, and the full result once completed. Omit job_id to inspect the bound DSH main session live status (idle/running, agentPreset, lastTurn) instead; wait_ms then blocks until the session goes idle.',
   parameters: {
     type: 'object',
     properties: {
-      job_id: { type: 'string', description: 'The jobId returned by dsh_delegate({ async: true }).' },
+      job_id: {
+        type: 'string',
+        description: 'Optional. The jobId returned by dsh_delegate({ async: true }). Omit to query the bound session live status.',
+      },
       wait_ms: { type: 'number', description: 'Optional max wait in milliseconds (capped at 60000).' },
     },
-    required: ['job_id'],
+  },
+}
+
+export const DSH_PTC_SCHEMA: ExposedToolSchema = {
+  name: DSH_PTC_TOOL_NAME,
+  description:
+    'Run a program inside DSH (PTC mode): the code is the body of an async function with top-level await/return, emitting output via console.log(...) or a returned JSON value. Native DSH tools are callable as async functions under the tools.* namespace (signatures in toolsList.ptcCallableTools). dsh_* bridge tools and run_code are not callable from the program.',
+  parameters: {
+    type: 'object',
+    properties: {
+      code: {
+        type: 'string',
+        description: 'Program source: async function body using await tools.<name>(args) for native tools.',
+      },
+      description: {
+        type: 'string',
+        description: 'Optional short human-readable summary of what the program does.',
+      },
+      timeout_ms: {
+        type: 'number',
+        description: 'Optional execution budget in milliseconds (default 60000, capped by the PTC runtime max and 300000).',
+      },
+    },
+    required: ['code'],
   },
 }
 

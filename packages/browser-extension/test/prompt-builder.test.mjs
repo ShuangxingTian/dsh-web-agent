@@ -301,3 +301,50 @@ test('buildHandoffPrompt produces structured cross-session handoff context', () 
   assert.ok(!prompt.includes('"dsh_action"'), 'handoff prompt should not contain tool-call JSON')
   assert.ok(prompt.trim().length > 0)
 })
+
+const ptcTool = { name: 'dsh_ptc', description: 'Run a program inside DSH.', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } }
+
+test('PTC mode prompt: dsh_ptc ladder rung + tools.* signatures + preset/status context', () => {
+  const result = {
+    tools: [ptcTool, delegate, delegateStatus],
+    ptcCallableTools: [nativeRead],
+    runtimeContext: { cwd: 'D:/proj', agentPreset: 'ptc', sessionStatus: 'running', sessionLastTurn: 7 },
+  }
+  const prompt = buildToolsSystemPrompt(result)
+  assert.ok(prompt.includes('### dsh_ptc 内可调用的 tools.*'), 'ptc callable section heading')
+  assert.ok(prompt.includes('- read(path*: string)'), 'callable signature rendered')
+  assert.ok(prompt.includes('Agent 预设 (agentPreset)：ptc'))
+  assert.ok(prompt.includes('会话状态 (sessionStatus)：running'))
+  assert.ok(prompt.includes('最近回合 (sessionLastTurn)：7'))
+  assert.ok(prompt.includes('多步确定性批处理 → dsh_ptc（PTC 模式，0 DSH token、零污染历史）'), 'ladder rung 2')
+  assert.ok(prompt.includes('dsh_delegate(mode: "session")（默认首选）'), 'ladder rung 3')
+  assert.ok(prompt.includes('dsh_delegate(mode: "isolated")'), 'ladder rung 4')
+  assert.ok(!prompt.includes('单步操作可直接调用下方列出的原生工具'), 'no native direct-call rung without top-level natives')
+})
+
+test('PTC signatures section requires both dsh_ptc and non-empty ptcCallableTools', () => {
+  const noCallables = buildToolsSystemPrompt({ tools: [ptcTool], ptcCallableTools: [] })
+  assert.ok(!noCallables.includes('### dsh_ptc 内可调用的 tools.*'))
+  const noPtcTool = buildToolsSystemPrompt({ tools: [nativeRead], ptcCallableTools: [nativeRead] })
+  assert.ok(!noPtcTool.includes('### dsh_ptc 内可调用的 tools.*'), 'orphan ptcCallableTools without dsh_ptc stay hidden')
+})
+
+test('capability notes: check live main-session status before session delegation', () => {
+  const prompt = buildToolsSystemPrompt([nativeRead, delegate, delegateStatus])
+  assert.ok(prompt.includes('主会话状态先行'))
+  assert.ok(prompt.includes('dsh_delegate_status()（省略 job_id）查询绑定主会话状态'))
+  assert.ok(prompt.includes('空闲直接发'))
+  assert.ok(prompt.includes('wait_ms 等待空闲'))
+  assert.ok(prompt.includes('on_busy: "steer" 纠偏'))
+  assert.ok(prompt.includes('on_busy: "queue" 接续下轮'))
+  assert.ok(prompt.includes('dsh_delegate_cancel 中止'))
+})
+
+test('routing ladder in native mode: delegate session is default, isolated is the side-task rung', () => {
+  const prompt = buildToolsSystemPrompt([nativeRead, delegate])
+  assert.ok(prompt.includes('- 单步操作可直接调用下方列出的原生工具'))
+  assert.ok(prompt.includes('dsh_delegate(mode: "session")（默认首选）'))
+  assert.ok(prompt.includes('复用主会话仓库上下文'))
+  assert.ok(prompt.includes('多路并发或独立支线 → dsh_delegate(mode: "isolated")'))
+  assert.ok(!prompt.includes('多步确定性批处理 → dsh_ptc'), 'no ptc rung without the ptc tool')
+})

@@ -5,6 +5,7 @@ import type {
   DshAgent,
   DshSessionEventLike,
   DshSessionTitleService,
+  DshTurnBoundaryProjection,
   DshUserMessage,
   AgentRegistryLike,
 } from './types.js'
@@ -24,6 +25,47 @@ export function sessionSeq(agent: DshAgent): number | undefined {
 
 export function sessionCwd(agent: DshAgent): string | undefined {
   return agent.session?.header?.cwd
+}
+
+/**
+ * Turn-boundary projection of the agent's session via the host agents
+ * registry (feature-detected turnBoundaryOf). Returns {} when the host
+ * exposes no such projection — never fabricates a 0 lastTurn.
+ */
+export function sessionTurnBoundary(ctx: unknown, agent: DshAgent): Partial<DshTurnBoundaryProjection> {
+  try {
+    const registry = getAgentRegistry(ctx)
+    if (!registry || typeof registry.turnBoundaryOf !== 'function' || !agent.session) return {}
+    const projection = registry.turnBoundaryOf(agent.session)
+    if (!projection || typeof projection !== 'object') return {}
+    const out: { -readonly [K in keyof DshTurnBoundaryProjection]?: DshTurnBoundaryProjection[K] } = {}
+    if (typeof projection.openTurnStartSeq === 'number' && Number.isFinite(projection.openTurnStartSeq)) {
+      out.openTurnStartSeq = projection.openTurnStartSeq
+    } else if (projection.openTurnStartSeq === null) {
+      out.openTurnStartSeq = null
+    }
+    if (typeof projection.lastStepStartSeq === 'number' && Number.isFinite(projection.lastStepStartSeq)) {
+      out.lastStepStartSeq = projection.lastStepStartSeq
+    } else if (projection.lastStepStartSeq === null) {
+      out.lastStepStartSeq = null
+    }
+    const boundary = projection.lastStepBoundary
+    if (
+      boundary && typeof boundary === 'object'
+      && (boundary.kind === 'start' || boundary.kind === 'end')
+      && typeof boundary.seq === 'number' && Number.isFinite(boundary.seq)
+    ) {
+      out.lastStepBoundary = { kind: boundary.kind, seq: boundary.seq }
+    } else if (boundary === null) {
+      out.lastStepBoundary = null
+    }
+    if (typeof projection.lastTurn === 'number' && Number.isFinite(projection.lastTurn)) {
+      out.lastTurn = projection.lastTurn
+    }
+    return out
+  } catch {
+    return {}
+  }
 }
 
 function sessionCreatedAt(agent: DshAgent): number {

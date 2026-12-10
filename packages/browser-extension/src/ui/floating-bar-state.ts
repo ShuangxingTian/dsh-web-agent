@@ -155,6 +155,39 @@ export function computeSessionLabel(input: {
   return input.selectedSessionId ? base : '自动跟随 · ' + base
 }
 
+const UUID_SESSION_SHORT_MAX = 24
+
+/**
+ * Compact session id for tight UI surfaces: a UUID-shaped id
+ * ('session-ae262cb2-b0f6-4665-...' or a bare UUID) collapses to its first
+ * segment ('session-ae262cb2'); any other over-long id is truncated with an
+ * ellipsis. Short ids pass through unchanged.
+ */
+export function shortenSessionId(sessionId: string): string {
+  const trimmed = (sessionId ?? '').trim()
+  if (!trimmed) return ''
+  const uuid = /^((?:session-)?[0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.exec(trimmed)
+  if (uuid) return uuid[1]
+  if (trimmed.length <= UUID_SESSION_SHORT_MAX) return trimmed
+  return trimmed.slice(0, UUID_SESSION_SHORT_MAX - 1) + '…'
+}
+
+/**
+ * Compact display label + full hover title for one bindable session:
+ * text prefers the title (or shortened id) plus workspace name; title keeps
+ * the complete title, full session id and workspace path for tooltips.
+ */
+export function formatSessionOptionLabel(session: SessionSummary): { text: string; title: string } {
+  const title = session.title?.trim() ?? ''
+  const ws = workspaceName(session.cwd)
+  const base = title || shortenSessionId(session.sessionId)
+  const text = ws ? base + '（' + ws + '）' : base
+  const fullTitle = [title, session.sessionId, session.cwd?.trim() ?? '']
+    .filter((part) => part.length > 0)
+    .join(' · ')
+  return { text, title: fullTitle || text }
+}
+
 /** Connection-dot tooltip/aria text. */
 export function connDotTitle(connected: boolean, sessionLabel: string): string {
   return (connected ? '已连接 DSH' : '未连接 DSH') + ' · ' + sessionLabel + ' · 点击重连'

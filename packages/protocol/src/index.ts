@@ -171,6 +171,12 @@ export interface RuntimeContextInfo {
   readonly sandboxMode?: string
   readonly approvalPolicy?: string
   readonly presentationMode?: 'native' | 'ptc' | 'both'
+  /** DSH agent preset composing the bound session (e.g. 'ptc'), when detectable. */
+  readonly agentPreset?: string
+  /** Live bound-session turn status. */
+  readonly sessionStatus?: 'idle' | 'running'
+  /** Most recent committed turn number of the bound session (0 before the first turn). */
+  readonly sessionLastTurn?: number
 }
 
 /** One skill in the live DSH skill catalog (summaries only; bodies via dsh_get_skill). */
@@ -205,6 +211,12 @@ export interface ToolsListResult {
   readonly sessionInfo?: SessionSummary
   /** All live DSH root sessions that a tab may bind to. */
   readonly availableSessions?: readonly SessionSummary[]
+  /**
+   * Native tools callable from inside dsh_ptc programs (PTC mode only):
+   * the frontend renders their tools.* signatures for program authoring.
+   * Absent in native mode, where the same tools are exposed top-level instead.
+   */
+  readonly ptcCallableTools?: readonly ExposedToolSchema[]
 }
 
 export interface ToolCallParams {

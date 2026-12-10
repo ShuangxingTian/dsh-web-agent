@@ -4,7 +4,16 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SpillWriter, DEFAULT_MAX_RESULT_CHARS, executeAttachFile } from '../dist/bridge/file-io.js'
-import { makeToolFilter, DEFAULT_READONLY_ALLOW_TOOLS, DSH_DELEGATE_STATUS_SCHEMA } from '../dist/bridge/schemas.js'
+import {
+  makeToolFilter,
+  DEFAULT_READONLY_ALLOW_TOOLS,
+  DSH_DELEGATE_SCHEMA,
+  DSH_DELEGATE_STATUS_SCHEMA,
+  DSH_DELEGATE_STATUS_TOOL_NAME,
+  DSH_PTC_SCHEMA,
+  DSH_PTC_TOOL_NAME,
+} from '../dist/bridge/schemas.js'
+import { onBusyUnsupportedText, parseDelegateOptions, sessionBusyText } from '../dist/bridge/delegate-manager.js'
 
 test('makeToolFilter: deny always wins over allow, prefix patterns work', () => {
   const { isAllowed } = makeToolFilter(['read', 'write*', 'session_*'], ['session_search', 'run_code'])
@@ -83,4 +92,33 @@ test('DEFAULT_MAX_RESULT_CHARS is the historical 12000 default', () => {
 test('dsh_delegate_status wait_ms cap is 60000 (60 seconds, tightened)', () => {
   assert.match(DSH_DELEGATE_STATUS_SCHEMA.description, /wait_ms \(max 60000\)/)
   assert.match(DSH_DELEGATE_STATUS_SCHEMA.parameters.properties.wait_ms.description, /capped at 60000/)
+})
+
+test('dsh_ptc schema: function-body code transport, code required', () => {
+  assert.equal(DSH_PTC_TOOL_NAME, 'dsh_ptc')
+  assert.equal(DSH_PTC_SCHEMA.name, 'dsh_ptc')
+  assert.deepEqual(DSH_PTC_SCHEMA.parameters.required, ['code'])
+  assert.equal(typeof DSH_PTC_SCHEMA.parameters.properties.code, 'object')
+  assert.equal(typeof DSH_PTC_SCHEMA.parameters.properties.timeout_ms, 'object')
+  assert.ok(DSH_PTC_SCHEMA.description.includes('tools.*'))
+})
+
+test('dsh_delegate_status schema: job_id optional, name via constant', () => {
+  assert.equal(DSH_DELEGATE_STATUS_SCHEMA.name, DSH_DELEGATE_STATUS_TOOL_NAME)
+  assert.equal(DSH_DELEGATE_STATUS_SCHEMA.parameters.required, undefined)
+  assert.ok(DSH_DELEGATE_STATUS_SCHEMA.description.includes('Omit job_id'))
+})
+
+test('dsh_delegate schema: session mode is the continuous-development default', () => {
+  assert.ok(DSH_DELEGATE_SCHEMA.description.includes('preferred for continuous development'))
+  assert.ok(DSH_DELEGATE_SCHEMA.parameters.properties.mode.description.includes('preferred'))
+  assert.ok(DSH_DELEGATE_SCHEMA.parameters.properties.mode.description.includes('anti-pollution'))
+})
+
+test('parseDelegateOptions + shared busy texts', () => {
+  assert.deepEqual(parseDelegateOptions(undefined), { task: '', context: '', mode: 'session', onBusy: 'reject', async: false })
+  assert.deepEqual(parseDelegateOptions({ task: '  ship it ', mode: 'isolated', on_busy: 'steer', async: true }), { task: 'ship it', context: '', mode: 'isolated', onBusy: 'steer', async: true })
+  assert.equal(parseDelegateOptions({ on_busy: 'nonsense' }).onBusy, 'reject')
+  assert.ok(onBusyUnsupportedText('queue').startsWith('ON_BUSY_UNSUPPORTED'))
+  assert.ok(sessionBusyText().startsWith('SESSION_BUSY'))
 })

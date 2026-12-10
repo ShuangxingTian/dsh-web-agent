@@ -20,10 +20,17 @@ import type {
 import type { LocalWsGateway } from '../transport/gateway.js'
 import { agentStatus, sessionIdOf, toSessionSummary as compatToSessionSummary } from '../compat/agent.js'
 import { flattenBlocks } from '../compat/events.js'
-import { executeTools, titleOfAgent as compatTitleOfAgent } from '../compat/services.js'
+import {
+  detectPresentationMode as compatDetectPresentationMode,
+  executeTools,
+  getPtcRuntime as compatGetPtcRuntime,
+  titleOfAgent as compatTitleOfAgent,
+} from '../compat/services.js'
 import type {
   DshAgent,
+  DshAgentPresetsService,
   DshApprovalService,
+  DshPtcRuntimeService,
   DshSandboxPolicyService,
   DshSessionTitleService,
   DshSkillsService,
@@ -33,7 +40,16 @@ import type {
   DshToolsService,
 } from '../compat/types.js'
 import { createContextCollector } from './context-collector.js'
-import { abortSessionAgent, createDelegateManager, executeMainAgentDelegation } from './delegate-manager.js'
+import {
+  abortSessionAgent,
+  createDelegateManager,
+  executeMainAgentDelegation,
+  inspectSessionStatus,
+  onBusyUnsupportedText,
+  parseDelegateOptions,
+  sessionBusyText,
+} from './delegate-manager.js'
+import { executePtcTool } from './ptc-runner.js'
 import { DEFAULT_MAX_RESULT_CHARS, SpillWriter, executeAttachFile } from './file-io.js'
 import {
   DEFAULT_READONLY_ALLOW_TOOLS,
@@ -47,6 +63,8 @@ import {
   DSH_DELEGATE_TOOL_NAME,
   DSH_GET_SKILL_SCHEMA,
   DSH_GET_SKILL_TOOL_NAME,
+  DSH_PTC_SCHEMA,
+  DSH_PTC_TOOL_NAME,
   RUN_CODE_TOOL_NAME,
   dedupeByName,
   listRegisteredTools,
@@ -87,6 +105,14 @@ export interface ToolBridgeOptions {
    * so an isolated delegation never recurses back into the browser provider.
    */
   readonly isolatedProviderExclude?: readonly string[]
+  /** Host context for compat preset / PTC-runtime / turn-boundary detection. */
+  readonly hostContext?: unknown
+  /** Explicit agent-preset service override (hostContext.agentPresets otherwise). */
+  readonly agentPresets?: DshAgentPresetsService
+  /** Explicit PTC runtime service override (hostContext.ptcRuntime otherwise). */
+  readonly ptcRuntime?: DshPtcRuntimeService
+  /** Late resolver for the PTC runtime service. */
+  readonly getPtcRuntime?: () => DshPtcRuntimeService | undefined
 }
 
 export interface ActiveCall {
@@ -112,7 +138,24 @@ export function registerToolBridge(
     sandboxPolicy: options.sandboxPolicy,
     approval: options.approval,
     systemPrompt: options.systemPrompt,
+    hostContext: options.hostContext,
+    agentPresets: options.agentPresets,
   })
+  // Compat detection context for per-call presentation checks (live host ctx
+  // when supplied; otherwise synthesized from the explicit service options).
+  const compatCtx: unknown = options.hostContext ?? {
+    tools,
+    ...(options.agentPresets === undefined ? {} : { agentPresets: options.agentPresets }),
+    ...(options.systemPrompt === undefined ? {} : { systemPrompt: options.systemPrompt }),
+  }
+  const resolvePtcRuntime = (): DshPtcRuntimeService | undefined =>
+    options.getPtcRuntime?.() ?? options.ptcRuntime
+    ?? (options.hostContext !== undefined ? compatGetPtcRuntime(options.hostContext) : undefined)
+  const isPtcEnabled = (): boolean => {
+    const runtime = resolvePtcRuntime()
+    return Boolean(runtime && typeof runtime.resolve === 'function' && typeof runtime.run === 'function')
+      && isAllowed(DSH_PTC_TOOL_NAME)
+  }
   const delegateManager = createDelegateManager({
     subagents: options.subagents,
     getSubagents: options.getSubagents,
@@ -186,13 +229,15 @@ export function registerToolBridge(
           toolsOut.push(DSH_DELEGATE_SCHEMA, DSH_DELEGATE_STATUS_SCHEMA, DSH_DELEGATE_CANCEL_SCHEMA)
         }
       }
-      // PTC mode: expose ONLY the safe self-authored bridge tools that the webpage
-      // can actually call directly (dsh_delegate / dsh_delegate_status /
-      // dsh_delegate_cancel / dsh_get_skill / dsh_attach_file). Native DSH tools
-      // and run_code stay internal and are reached via dsh_delegate.
-      // Native mode: also expose the native tool schemas directly.
+      // Native mode: expose native tool schemas top-level (never run_code,
+      // never dsh_ptc). PTC mode: expose ONLY dsh_ptc (typed-program transport)
+      // plus the bridge builtins; native tools stay callable inside programs
+      // and are advertised via ptcCallableTools for tools.* signatures.
+      const exposePtc = snapshot.presentationMode === 'ptc' && isPtcEnabled()
       if (snapshot.presentationMode !== 'ptc') {
         toolsOut.push(...nativeExposed)
+      } else if (exposePtc) {
+        toolsOut.push(DSH_PTC_SCHEMA)
       }
       pushBuiltins()
 
@@ -204,6 +249,7 @@ export function registerToolBridge(
         ...(snapshot.projectInstructions === undefined ? {} : { projectInstructions: snapshot.projectInstructions }),
         ...(agent === undefined ? {} : { sessionInfo: toSessionSummary(agent) }),
         ...(availableSessions.length === 0 ? {} : { availableSessions }),
+        ...(exposePtc ? { ptcCallableTools: nativeExposed } : {}),
       }
     },
   )
@@ -216,6 +262,7 @@ export function registerToolBridge(
       const isDelegateCancelCall = params.name === DSH_DELEGATE_CANCEL_TOOL_NAME && isDelegateEnabled()
       const isGetSkillCall = params.name === DSH_GET_SKILL_TOOL_NAME && isGetSkillEnabled()
       const isAttachCall = params.name === DSH_ATTACH_FILE_TOOL_NAME && isAttachEnabled()
+      const isPtcCall = params.name === DSH_PTC_TOOL_NAME && isPtcEnabled()
       // Hard reject top-level run_code regardless of any allowlist: executing it
       // through the bridge on an idle agent corrupts the DSH session log.
       if (params.name === RUN_CODE_TOOL_NAME) {
@@ -227,7 +274,7 @@ export function registerToolBridge(
           isError: true,
         }
       }
-      if (!isDelegateCall && !isDelegateStatusCall && !isDelegateCancelCall && !isGetSkillCall && !isAttachCall && !isAllowed(params.name)) {
+      if (!isDelegateCall && !isDelegateStatusCall && !isDelegateCancelCall && !isGetSkillCall && !isAttachCall && !isPtcCall && !isAllowed(params.name)) {
         return {
           callId: params.callId,
           content: 'Tool "' + params.name + '" is not permitted for web AI sessions.',
@@ -249,6 +296,31 @@ export function registerToolBridge(
       activeCalls.set(params.callId, { controller, clientId, sessionId: sessionIdOf(agent) })
 
       try {
+        if (isPtcCall) {
+          const code = typeof params.args?.code === 'string' ? params.args.code : ''
+          if (!code.trim()) {
+            return await spill.finalize(
+              params.callId,
+              'dsh_ptc requires a non-empty string "code" argument (async function body; native tools via tools.*).',
+              true,
+            )
+          }
+          const ran = await executePtcTool({
+            ctx: options.hostContext,
+            tools,
+            isAllowed,
+            getPtcRuntime: resolvePtcRuntime,
+          }, {
+            agent,
+            code,
+            ...(typeof params.args?.description === 'string' ? { description: params.args.description } : {}),
+            ...(typeof params.args?.timeout_ms === 'number' ? { timeoutMs: params.args.timeout_ms } : {}),
+            signal: controller.signal,
+          })
+          const update = await collector.computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
+          return await spill.finalize(params.callId, ran.text, ran.isError, update)
+        }
+
         if (isAttachCall) {
           const attached = await executeAttachFile(agent, params.args, controller.signal)
           if (attached.attachments) {
@@ -270,13 +342,25 @@ export function registerToolBridge(
 
         if (isDelegateStatusCall) {
           const jobId = typeof params.args?.job_id === 'string' ? params.args.job_id : ''
+          const waitMs = typeof params.args?.wait_ms === 'number'
+            ? Math.max(0, Math.min(params.args.wait_ms, 60000))
+            : 0
+          // No job_id: inspect the bound main session live status instead.
+          if (!jobId) {
+            const snapshot = await inspectSessionStatus(
+              options.hostContext,
+              agent,
+              waitMs,
+              controller.signal,
+              delegateManager.runningSessionJob(sessionIdOf(agent)),
+            )
+            const update = await collector.computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
+            return await spill.finalize(params.callId, JSON.stringify(snapshot), false, update)
+          }
           const job = delegateManager.getJob(jobId)
           if (!job) {
             return { callId: params.callId, content: '未知 job_id: ' + jobId, isError: true }
           }
-          const waitMs = typeof params.args?.wait_ms === 'number'
-            ? Math.max(0, Math.min(params.args.wait_ms, 60000))
-            : 0
           await delegateManager.waitForJob(job, waitMs)
           const status = delegateManager.statusResult(job)
           const update = await collector.computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
@@ -316,26 +400,19 @@ export function registerToolBridge(
         }
 
         if (isDelegateCall) {
-          const delegateMode = params.args?.mode === 'isolated' ? 'isolated' : 'session'
-          const onBusy = params.args?.on_busy === 'steer' || params.args?.on_busy === 'queue' ? params.args.on_busy : 'reject'
+          const parsedDelegate = parseDelegateOptions(params.args)
+          const delegateMode = parsedDelegate.mode
+          const onBusy = parsedDelegate.onBusy
           if (delegateMode === 'isolated' && onBusy !== 'reject') {
-            return await spill.finalize(
-              params.callId,
-              'ON_BUSY_UNSUPPORTED: on_busy "' + onBusy + '" is only supported in session mode; isolated runs cannot steer or queue onto a running turn.',
-              true,
-            )
+            return await spill.finalize(params.callId, onBusyUnsupportedText(onBusy), true)
           }
           // Never silently queue a second session-mode delegation on a busy session.
           // on_busy steer/queue are explicit opt-ins handled by the delegate
           // execution path (immediate structured steered/queued results).
           if (delegateMode === 'session' && onBusy === 'reject' && (agentStatus(agent) === 'running' || delegateManager.hasRunningSessionJob(sessionIdOf(agent)))) {
-            return await spill.finalize(
-              params.callId,
-              'SESSION_BUSY: 当前会话正在运行其他任务，无法再执行 session 模式委派。请等待其完成、先取消，或改用 mode="isolated"。',
-              true,
-            )
+            return await spill.finalize(params.callId, sessionBusyText(), true)
           }
-          if (params.args?.async === true) {
+          if (parsedDelegate.async) {
             const job = delegateManager.startJob(agent, delegateMode, params.args)
             return await spill.finalize(
               params.callId,
@@ -356,6 +433,17 @@ export function registerToolBridge(
           )
           const update = await collector.computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
           return await spill.finalize(params.callId, delegated.text, delegated.isError, update)
+        }
+
+        // PTC mode: native tools are only reachable inside dsh_ptc programs
+        // (tools.* bindings). A top-level native call is rejected server-side,
+        // not merely hidden from the exposed list.
+        if ((await compatDetectPresentationMode(compatCtx, agent)) === 'ptc') {
+          return await spill.finalize(
+            params.callId,
+            'Tool "' + params.name + '" is not exposed top-level in PTC mode. Call it from inside a dsh_ptc program via tools.' + params.name + '.',
+            true,
+          )
         }
 
         const batch = await executeTools(tools, {

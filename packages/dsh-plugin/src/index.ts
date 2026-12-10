@@ -205,6 +205,9 @@ export function apply(ctx: CordisLikeContext, config: WebAiBridgeConfig = {}): W
         sandboxPolicy: resolveService<DshSandboxPolicyService>(ctx, 'sandboxPolicy'),
         approval: resolveService<DshApprovalService>(ctx, 'approval'),
         systemPrompt: resolveService<DshSystemPromptService>(ctx, 'systemPrompt'),
+        // Compat preset / PTC-runtime / turn-boundary detection resolves
+        // agentPresets, ptcRuntime and agents lazily from the live host ctx.
+        hostContext: ctx,
       })
     : () => undefined
 

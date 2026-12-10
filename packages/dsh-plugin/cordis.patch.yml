@@ -28,6 +28,7 @@
           - dsh_delegate_cancel
           - dsh_get_skill
           - dsh_attach_file
+          - dsh_ptc
           # run_code deliberately omitted: calling it directly from a web AI
           # session writes tool/ptc-dispatch-start outside an open turn and
           # corrupts the DSH session. Internal tools are reached via dsh_delegate.

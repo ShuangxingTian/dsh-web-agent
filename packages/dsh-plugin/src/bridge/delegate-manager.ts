@@ -14,6 +14,7 @@ import {
   getAgentInboxCounts,
   sessionIdOf,
   sessionSeq,
+  sessionTurnBoundary,
   snapshotEvents,
   steerAgent,
   tryCancelAgentSync,
@@ -31,6 +32,7 @@ import {
   subagentsFacadeFromService,
   waitForSubagentTreeWork,
 } from '../compat/subagent.js'
+import { detectAgentPreset } from '../compat/services.js'
 import type {
   DshAgent,
   DshContentBlock,
@@ -179,6 +181,106 @@ async function executeIsolatedDelegation(
   }
 }
 
+/** Parsed dsh_delegate call options (single parsing source for bridge + engine). */
+export interface DelegateCallOptions {
+  readonly task: string
+  readonly context: string
+  readonly mode: 'session' | 'isolated'
+  readonly onBusy: 'reject' | 'queue' | 'steer'
+  readonly async: boolean
+}
+
+export function parseDelegateOptions(args: Record<string, unknown> | undefined): DelegateCallOptions {
+  return {
+    task: typeof args?.task === 'string' ? args.task.trim() : '',
+    context: typeof args?.context === 'string' ? args.context.trim() : '',
+    mode: args?.mode === 'isolated' ? 'isolated' : 'session',
+    onBusy: args?.on_busy === 'steer' || args?.on_busy === 'queue' ? args.on_busy : 'reject',
+    async: args?.async === true,
+  }
+}
+
+export function onBusyUnsupportedText(onBusy: string): string {
+  return 'ON_BUSY_UNSUPPORTED: on_busy "' + onBusy + '" is only supported in session mode; isolated runs cannot steer or queue onto a running turn.'
+}
+
+export function sessionBusyText(): string {
+  return 'SESSION_BUSY: 当前会话正在运行其他任务，无法再执行 session 模式委派。请等待其完成、先取消，或改用 mode="isolated"。'
+}
+
+/** Live bound-session status snapshot (dsh_delegate_status without job_id). */
+export interface SessionStatusSnapshot {
+  readonly status: 'idle' | 'running'
+  readonly sessionId: string
+  readonly agentPreset?: string
+  readonly lastTurn?: number
+  readonly openTurn: boolean
+  readonly activeJobId?: string
+  readonly progress?: DelegateProgress
+  readonly inbox?: { readonly nextStep: number; readonly nextTurn: number }
+}
+
+/**
+ * Inspect the bound main session live status. When waitMs > 0 and the
+ * session is running, races idle-wait against the wait budget and the
+ * caller signal, then returns the latest snapshot (never throws on abort).
+ */
+export async function inspectSessionStatus(
+  ctx: unknown,
+  agent: DshAgent,
+  waitMs: number,
+  signal: AbortSignal,
+  activeJob?: DelegateJob,
+): Promise<SessionStatusSnapshot> {
+  const build = (): SessionStatusSnapshot => {
+    const boundary = sessionTurnBoundary(ctx, agent)
+    const preset = detectAgentPreset(ctx, agent)
+    const base: SessionStatusSnapshot = {
+      status: agentStatus(agent) === 'running' ? 'running' : 'idle',
+      sessionId: sessionIdOf(agent),
+      openTurn: boundary.openTurnStartSeq !== undefined && boundary.openTurnStartSeq !== null,
+      ...(preset === undefined ? {} : { agentPreset: preset }),
+      ...(boundary.lastTurn === undefined ? {} : { lastTurn: boundary.lastTurn }),
+      ...(activeJob === undefined ? {} : {
+        activeJobId: activeJob.id,
+        progress: {
+          stepCount: activeJob.stepCount,
+          lastTool: activeJob.lastTool,
+          lastStep: activeJob.lastStep,
+          lastActivityAt: activeJob.lastActivityAt,
+        },
+        inbox: getAgentInboxCounts(agent),
+      }),
+    }
+    return base
+  }
+  const clampedWait = Number.isFinite(waitMs) ? Math.max(0, Math.min(waitMs, 60_000)) : 0
+  if (clampedWait <= 0 || agentStatus(agent) !== 'running') return build()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  try {
+    await Promise.race([
+      whenAgentIdle(agent),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, clampedWait)
+      }),
+      new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          resolve()
+          return
+        }
+        onAbort = () => resolve()
+        signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } catch {
+    // idle-wait failures degrade to the latest snapshot below
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+  return build()
+}
 export async function executeMainAgentDelegation(
   agent: DshAgent,
   subagents: DshSubagentRunner | undefined,
@@ -190,19 +292,14 @@ export async function executeMainAgentDelegation(
     readonly onProgress?: (progress: DelegateProgress) => void
   } = {},
 ): Promise<{ text: string; isError: boolean }> {
-  const rawTask = typeof args?.task === 'string' ? args.task.trim() : ''
+  const parsed = parseDelegateOptions(args)
+  const { task: rawTask, context: rawContext, mode, onBusy } = parsed
   if (!rawTask) {
     return { text: 'dsh_delegate requires a non-empty string "task" argument.', isError: true }
   }
-  const rawContext = typeof args?.context === 'string' ? args.context.trim() : ''
-  const mode = args?.mode === 'isolated' ? 'isolated' : 'session'
-  const onBusy = args?.on_busy === 'steer' || args?.on_busy === 'queue' ? args.on_busy : 'reject'
   if (mode === 'isolated') {
     if (onBusy !== 'reject') {
-      return {
-        text: 'ON_BUSY_UNSUPPORTED: on_busy "' + onBusy + '" is only supported in session mode; isolated runs cannot steer or queue onto a running turn.',
-        isError: true,
-      }
+      return { text: onBusyUnsupportedText(onBusy), isError: true }
     }
     return await executeIsolatedDelegation(agent, subagents, rawTask, rawContext, signal, options.isolatedProviderExclude, options.isolatedDisposeTimeoutMs)
   }
@@ -245,10 +342,7 @@ export async function executeMainAgentDelegation(
         isError: false,
       }
     }
-    return {
-      text: 'SESSION_BUSY: 当前会话正在运行其他任务，无法再执行 session 模式委派。请等待其完成、先取消，或改用 mode="isolated"。',
-      isError: true,
-    }
+    return { text: sessionBusyText(), isError: true }
   }
   if (!canFollowup(agent) || !canAwaitIdle(agent)) {
     return {
@@ -515,6 +609,11 @@ export function createDelegateManager(options: DelegateManagerOptions = {}) {
     },
     getJob: (jobId: string): DelegateJob | undefined => delegateJobs.get(jobId),
     hasRunningSessionJob,
+    /** The running session-mode job owning one session, when any. */
+    runningSessionJob: (sessionId: string): DelegateJob | undefined =>
+      [...delegateJobs.values()].find(
+        (job) => job.status === 'running' && job.mode === 'session' && job.sessionId === sessionId,
+      ),
     cancelJob: cancelRunningJob,
     waitForJob,
     statusResult: delegateStatusResult,
