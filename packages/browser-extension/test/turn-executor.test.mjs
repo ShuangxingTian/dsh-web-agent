@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { TurnExecutor } from '../dist/content/turn-executor.js'
+import { PageLock } from '../dist/content/page-lock.js'
 
 const flush = async (times = 6) => { for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r)) }
 
@@ -135,4 +136,59 @@ test('abortRun on an idle executor is a no-op', async () => {
   h.executor.abortRun('run-1')
   assert.equal(h.calls.stop, 0)
   assert.equal(h.executor.isRunning(), false)
+})
+
+function makeLockedExecutor(h, pageLock) {
+  return new TurnExecutor({
+    adapter: h.adapter,
+    reportState: (s, r) => h.reported.push([s, r]),
+    setStatus: (t, l) => h.statuses.push([t, l]),
+    sleep: async (ms) => { h.nowRef.value += ms },
+    now: () => h.nowRef.value,
+    pageLock,
+  })
+}
+
+test('runTurn fails PAGE_BUSY without touching state when the page lock is held', async () => {
+  const h = makeExecutor()
+  const pageLock = new PageLock()
+  const generation = pageLock.acquire('tool-batch')
+  const executor = makeLockedExecutor(h, pageLock)
+  const res = await executor.runTurn(params())
+  assert.equal(res.stopReason, 'error')
+  assert.match(res.diagnostic, /PAGE_BUSY/)
+  assert.equal(h.calls.fill.length, 0)
+  assert.equal(executor.isRunning(), false)
+  assert.equal(pageLock.owner(), 'tool-batch', 'foreign lock untouched')
+  pageLock.release(generation)
+})
+
+test('abort during fill bails before submit', async () => {
+  const h = makeExecutor()
+  const pageLock = new PageLock()
+  const executor = makeLockedExecutor(h, pageLock)
+  h.adapter.fillPrompt = async (text) => { h.calls.fill.push(text); executor.abortRun('run-1') }
+  const res = await executor.runTurn(params())
+  assert.equal(res.stopReason, 'aborted')
+  assert.equal(h.calls.submit, 0, 'cancelled prompt is never submitted')
+  assert.equal(pageLock.owner(), null, 'lock released after bail')
+})
+
+test('a second concurrent runTurn is PAGE_BUSY while the first completes', async () => {
+  const h = makeExecutor()
+  const pageLock = new PageLock()
+  const executor = makeLockedExecutor(h, pageLock)
+  let openFill
+  const gate = new Promise((r) => { openFill = r })
+  h.adapter.fillPrompt = async (text) => { h.calls.fill.push(text); await gate }
+  const first = executor.runTurn(params())
+  await flush(3)
+  const second = await executor.runTurn(params({ runId: 'run-2' }))
+  assert.match(second.diagnostic, /PAGE_BUSY/)
+  h.adapter.current = { messageId: 'm1', text: 'final answer', isComplete: true }
+  openFill()
+  const firstRes = await first
+  assert.equal(firstRes.stopReason, 'completed')
+  assert.equal(h.calls.fill.length, 1, 'only the first turn filled the prompt')
+  assert.equal(pageLock.owner(), null)
 })

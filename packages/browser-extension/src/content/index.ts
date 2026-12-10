@@ -10,11 +10,26 @@ import { createDefaultAdapterRegistry, type SiteAdapter } from '../adapters/inde
 import { MSG, type ReconnectResponse, type TabRegisterResponse, type ToolsCallResponse, type ToolsListResponse } from '../shared/messages.js'
 import { createFloatingBar } from '../ui/floating-bar.js'
 import { buildHandoffPrompt, buildToolsSystemPrompt } from './prompt-builder.js'
+import { PageLock } from './page-lock.js'
 import { ToolRunner, type ToolRunnerRpc } from './tool-runner.js'
 import { TurnExecutor } from './turn-executor.js'
 import { PERMISSION_LABELS, filterToolsByGroups } from './tool-policy.js'
 
+const WINDOW_CLEANUP_KEY = '__dshWebAgentCleanup__'
+
 function bootstrapContentScript(): void {
+  // Hot-reload idempotency: a previous bootstrap in this page (same isolated
+  // world surviving an extension reload) tears itself down first.
+  const windowRecord = window as unknown as Record<string, unknown>
+  const previousCleanup = windowRecord[WINDOW_CLEANUP_KEY]
+  if (typeof previousCleanup === 'function') {
+    try {
+      previousCleanup()
+    } catch {
+      // ignore teardown failures; mount fresh regardless
+    }
+    windowRecord[WINDOW_CLEANUP_KEY] = undefined
+  }
   const registry = createDefaultAdapterRegistry()
   const matched = registry.matchUrl(window.location.href)
   if (!matched) return
@@ -109,10 +124,15 @@ function bootstrapContentScript(): void {
     },
   })
 
+  // One shared lock arbitrating the prompt input between Direction-A tool
+  // batches and Direction-B web turns.
+  const pageLock = new PageLock()
+
   const turnExecutor = new TurnExecutor({
     adapter,
     reportState,
     setStatus: (text, level, recordLog) => ui.setStatus(text, level, recordLog),
+    pageLock,
   })
 
   runner = new ToolRunner({
@@ -123,6 +143,7 @@ function bootstrapContentScript(): void {
     getPathname: () => window.location.pathname,
     reportState,
     isTurnActive: () => turnExecutor.isRunning(),
+    pageLock,
   })
 
   // Default to "not connected" until the background confirms the real WS state
@@ -205,11 +226,11 @@ function bootstrapContentScript(): void {
   runner.primeInitial(adapter.readLatestResponse())
 
   // Direction A watcher: detects completed assistant messages containing tool calls
-  setInterval(() => {
+  const watcherTimer = setInterval(() => {
     runner.pollOnce()
   }, 400)
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  const onContentMessage = (message: any, _sender: any, sendResponse: (response?: unknown) => void): boolean => {
     const msg = message as { type?: string; connected?: unknown; targetSessionId?: unknown; params?: unknown }
     if (msg.type === MSG.BindSession) {
       if (typeof msg.targetSessionId === 'string') applyBoundSession(msg.targetSessionId)
@@ -243,7 +264,21 @@ function bootstrapContentScript(): void {
       return false
     }
     return false
-  })
+  }
+  chrome.runtime.onMessage.addListener(onContentMessage)
+
+  // Publish the teardown hook: re-injection (extension hot reload) invokes
+  // it before mounting a fresh instance, so watchers/listeners/hosts from
+  // the previous bootstrap never stack.
+  windowRecord[WINDOW_CLEANUP_KEY] = (): void => {
+    clearInterval(watcherTimer)
+    try {
+      ;(chrome.runtime.onMessage as unknown as { removeListener?: (fn: unknown) => void }).removeListener?.(onContentMessage)
+    } catch {
+      // listener registry may already be gone after context invalidation
+    }
+    ui.destroy()
+  }
 
   registerCurrentTab()
 }

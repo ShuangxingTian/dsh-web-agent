@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ToolRunner } from '../dist/content/tool-runner.js'
+import { PageLock } from '../dist/content/page-lock.js'
 
 const flush = async (times = 6) => { for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r)) }
 
@@ -226,4 +227,107 @@ test('chat switch mid-flight suppresses the reply (anti-crosstalk)', async () =>
   }
   await runner2.executeCalls([{ name: 'read', arguments: { path: 'a.txt' } }])
   assert.equal(h.adapter.submitted, 0)
+})
+
+function makeLockedRunner(h, pageLock, extra = {}) {
+  return new ToolRunner({
+    adapter: h.adapter,
+    rpc: h.rpc,
+    ui: h.ui,
+    getTargetSessionId: () => 'sess-1',
+    getPathname: () => '/',
+    reportState: () => {},
+    sleep: async () => {},
+    now: () => h.nowRef.value,
+    pageLock,
+    ...extra,
+  })
+}
+
+test('executeCalls defers while a web turn holds the page lock', async () => {
+  const h = makeHarness()
+  const pageLock = new PageLock()
+  const generation = pageLock.acquire('web-turn')
+  const runner = makeLockedRunner(h, pageLock)
+  await runner.executeCalls([{ name: 'read', arguments: { path: 'a.txt' } }])
+  assert.equal(h.rpc.calls.length, 0)
+  assert.equal(pageLock.owner(), 'web-turn')
+  pageLock.release(generation)
+  await runner.executeCalls([{ name: 'read', arguments: { path: 'a.txt' } }])
+  assert.equal(h.rpc.calls.length, 1)
+  assert.equal(pageLock.owner(), null, 'batch lock released after execution')
+})
+
+test('one call rejection is encapsulated and the batch continues', async () => {
+  const h = makeHarness()
+  h.rpc.handler = async (params) => {
+    if (params.name === 'read') throw new Error('boom-read')
+    return { ok: true, result: { callId: params.callId, content: 'OK:write', isError: false } }
+  }
+  const runner = makeLockedRunner(h, new PageLock())
+  await runner.executeCalls([
+    { name: 'read', arguments: {} },
+    { name: 'write', arguments: {} },
+  ])
+  assert.equal(h.rpc.calls.length, 2)
+  assert.equal(h.adapter.submitted, 1, 'batch reply still delivered')
+  assert.ok(h.adapter.filled.some((t) => t.includes('boom-read')), 'error surfaced in reply')
+  assert.ok(h.adapter.filled.some((t) => t.includes('OK:write')))
+})
+
+test('a wedged call times out into an error result instead of hanging forever', async () => {
+  const h = makeHarness()
+  h.rpc.handler = () => new Promise(() => {})
+  const runner = makeLockedRunner(h, new PageLock(), { callTimeoutMs: 30 })
+  await runner.executeCalls([{ name: 'read', arguments: {} }])
+  assert.equal(h.adapter.submitted, 1)
+  assert.ok(h.adapter.filled.some((t) => t.includes('TOOL_CALL_TIMEOUT')))
+})
+
+test('interrupt settles a hanging call immediately', async () => {
+  const h = makeHarness()
+  h.rpc.handler = () => new Promise(() => {})
+  const runner = makeLockedRunner(h, new PageLock())
+  const pending = runner.executeCalls([
+    { name: 'read', arguments: {} },
+    { name: 'write', arguments: {} },
+  ])
+  await flush(3)
+  assert.equal(h.rpc.calls.length, 1)
+  runner.interruptActive()
+  await pending
+  assert.equal(h.rpc.calls.length, 1, 'batch aborted after first call')
+  assert.ok(h.ui.statuses.some((s) => s.text.includes('已中断')))
+})
+
+test('flushPendingReplies keeps the queue when delivery fails, clears on success', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'readonly'
+  h.adapter.inputText = 'still typing'
+  await drivePoll(h, [{ name: 'read', arguments: { path: 'a.txt' } }])
+  assert.equal(h.adapter.submitted, 0, 'reply parked while typing')
+  h.adapter.inputText = ''
+  h.adapter.fillPrompt = async () => { throw new Error('fill boom') }
+  await h.runner.flushPendingReplies()
+  assert.equal(h.ui.pendingCounts[h.ui.pendingCounts.length - 1], 1, 'queue retained after failed flush')
+  h.adapter.fillPrompt = async (t) => { h.adapter.filled.push(t) }
+  await h.runner.flushPendingReplies()
+  assert.equal(h.ui.pendingCounts[h.ui.pendingCounts.length - 1], 0, 'queue cleared after successful flush')
+  assert.equal(h.adapter.submitted, 1)
+})
+
+test('processedKeys is bounded: the oldest key is forgotten past the cap', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'readonly'
+  const first = { messageId: 'm-old', text: toolBlock([{ name: 'read', arguments: { path: 'x' } }]), isComplete: true }
+  h.runner.primeInitial(first)
+  for (let i = 1; i <= 501; i += 1) {
+    h.runner.primeInitial({ messageId: 'm' + i, text: 't' + i, isComplete: true })
+  }
+  h.adapter.response = first
+  h.runner.pollOnce()
+  h.nowRef.value += 1000
+  h.runner.pollOnce()
+  await flush()
+  assert.equal(h.rpc.calls.length, 1, 'evicted key is processed again')
 })

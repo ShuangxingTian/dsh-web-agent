@@ -62,18 +62,44 @@ export function isElementVisible(el: Element | null | undefined): boolean {
 }
 
 /**
- * Write text into a prompt element. For rich/contenteditable editors prefer
- * execCommand('insertText') so the framework's own state stays in sync;
- * otherwise fall back to textContent + a synthetic InputEvent.
+ * First element matching any selector (in order) that is actually visible.
+ * Hidden/stale template buttons earlier in DOM order are skipped.
+ */
+export function queryFirstVisible<T extends Element = HTMLElement>(
+  selectors: readonly string[],
+  root: ParentNode = document,
+): SelectorCandidateResult<T> | null {
+  for (const selector of selectors) {
+    for (const el of root.querySelectorAll<T>(selector)) {
+      if (isElementVisible(el)) return { element: el, matchedSelector: selector }
+    }
+  }
+  return null
+}
+
+/**
+ * Atomically write text into a prompt element: focus, select-all + delete
+ * any existing draft, insert the new text, then read back and verify the
+ * editor now holds exactly the intended text. For rich/contenteditable
+ * editors prefer execCommand('insertText') so the framework's own state
+ * stays in sync; otherwise fall back to textContent + a synthetic InputEvent.
  */
 export async function setPromptText(el: HTMLElement, text: string): Promise<void> {
   el.focus()
   if (el.isContentEditable) {
     try {
+      const selection = typeof window !== 'undefined' ? window.getSelection() : null
+      if (selection) {
+        const range = document.createRange()
+        range.selectNodeContents(el)
+        selection.removeAllRanges()
+        selection.addRange(range)
+        document.execCommand('delete', false, undefined)
+      }
       const ok = document.execCommand('insertText', false, text)
       if (ok) {
         el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }))
-        return
+        if (readInputText(el) === stripZeroWidth(text)) return
       }
     } catch {
       // fall through to the textContent fallback

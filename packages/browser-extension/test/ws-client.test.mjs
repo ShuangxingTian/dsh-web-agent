@@ -129,7 +129,7 @@ test('handshake success: authenticated, state emitted, session token persisted, 
   client.close()
 })
 
-test('handshake UNAUTHORIZED clears session token, closes 4001 and schedules no reconnect', async () => {
+test('handshake UNAUTHORIZED clears session token, closes 4001 and schedules a backoff reconnect (#14)', async () => {
   const store = makeStore({ url: 'ws://127.0.0.1:9999', token: 'tok-1', sessionToken: 'stale' })
   const { client, timers } = makeClient({ store })
   const p = client.connect()
@@ -144,7 +144,8 @@ test('handshake UNAUTHORIZED clears session token, closes 4001 and schedules no 
   assert.equal(ws.closeCode, 4001)
   assert.equal(store.saves.length, 1)
   assert.equal(store.saves[0].sessionToken, undefined, 'session token cleared')
-  assert.equal(timers.timeouts.size, 0, 'no reconnect after 4001')
+  assert.equal(timers.timeouts.size, 1, 'backoff reconnect scheduled after 4001 (retries with pairing token)')
+  assert.deepEqual(timers.delays, [10000, 1000], 'handshake timeout, then first backoff delay')
   client.close()
 })
 
@@ -206,20 +207,20 @@ test('reconnect uses exponential backoff and resets after a successful handshake
   const first = await connectOk(client)
   first.ws.serverClose(1006)
   await flush()
-  assert.deepEqual(timers.delays, [1000])
+  assert.deepEqual(timers.delays, [10000, 1000], 'handshake timeout, then first backoff')
   timers.fireNextTimeout()
   await flush()
   let ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]
   assert.notEqual(ws, first.ws, 'a fresh socket is created on retry')
   ws.serverClose(1006)
   await flush()
-  assert.deepEqual(timers.delays, [1000, 2000])
+  assert.deepEqual(timers.delays, [10000, 1000, 2000])
   timers.fireNextTimeout()
   await flush()
   ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]
   ws.serverClose(1006)
   await flush()
-  assert.deepEqual(timers.delays, [1000, 2000, 4000])
+  assert.deepEqual(timers.delays, [10000, 1000, 2000, 4000])
   timers.fireNextTimeout()
   await flush()
   ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]
@@ -231,7 +232,7 @@ test('reconnect uses exponential backoff and resets after a successful handshake
   assert.equal(client.connected, true)
   ws.serverClose(1006)
   await flush()
-  assert.deepEqual(timers.delays, [1000, 2000, 4000, 1000], 'backoff resets after success')
+  assert.deepEqual(timers.delays, [10000, 1000, 2000, 4000, 10000, 1000], 'backoff resets after success (second 10000 is the successful handshake timeout)')
   client.close()
 })
 
@@ -285,4 +286,81 @@ test('connect without stored config resolves false and never opens a socket', as
   const { client } = makeClient({ store })
   assert.equal(await client.connect(), false)
   assert.equal(FakeWebSocket.instances.length, 0)
+})
+
+test('heartbeat ping timeout closes the socket to drive reconnect', async () => {
+  const { client, timers } = makeClient()
+  const p = client.connect()
+  await flush()
+  const ws = FakeWebSocket.instances[0]
+  ws.serverOpen()
+  await flush()
+  const hs = ws.sentWith('handshake')
+  ws.serverSend({ kind: 'res', id: hs.id, ok: true, result: { sessionToken: 's', protocolVersion: '0.1.0', heartbeatIntervalMs: 1000 } })
+  assert.equal(await p, true)
+  const [interval] = [...timers.intervals.values()]
+  interval.fn()
+  await flush()
+  assert.ok(ws.sentWith('ping'), 'ping sent')
+  const pingTimeout = [...timers.timeouts.values()].find((t) => t.ms === 1000)
+  assert.ok(pingTimeout, 'ping armed with a bounded timeout')
+  timers.fireNextTimeout()
+  await flush()
+  assert.equal(ws.readyState, 3, 'socket closed after ping timeout')
+  client.close()
+})
+
+test('handshake timeout fails the connect attempt and closes the socket', async () => {
+  const { client, timers } = makeClient({ options: { handshakeTimeoutMs: 500 } })
+  const p = client.connect()
+  await flush()
+  const ws = FakeWebSocket.instances[0]
+  ws.serverOpen()
+  await flush()
+  const hsTimeout = [...timers.timeouts.values()].find((t) => t.ms === 500)
+  assert.ok(hsTimeout, 'handshake armed with timeout')
+  timers.fireNextTimeout()
+  assert.equal(await p, false)
+  assert.equal(ws.readyState, 3)
+  client.close()
+})
+
+test('close() during in-flight connect prevents any socket creation', async () => {
+  let resolveClientId
+  const timers = makeFakeTimers()
+  const store = makeStore({ url: 'ws://127.0.0.1:9999', token: 'tok-1' })
+  FakeWebSocket.instances.length = 0
+  const client = new WsClient({
+    store,
+    clientId: () => new Promise((r) => { resolveClientId = r }),
+    webSocketCtor: FakeWebSocket,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    setIntervalFn: timers.setIntervalFn,
+    clearIntervalFn: timers.clearIntervalFn,
+  })
+  const p = client.connect()
+  client.close()
+  resolveClientId('ext-late')
+  assert.equal(await p, false)
+  await flush()
+  assert.equal(FakeWebSocket.instances.length, 0, 'close() vetoed the in-flight connect')
+})
+
+test('connectPromise identity survives a superseded attempt settling', async () => {
+  const { client } = makeClient()
+  const p1 = client.connect()
+  await flush()
+  const ws1 = FakeWebSocket.instances[0]
+  ws1.serverOpen()
+  await flush()
+  const p2 = client.reconnectNow()
+  await flush()
+  assert.equal(await p1, false, 'superseded attempt settles false')
+  const p3 = client.connect()
+  const p4 = client.connect()
+  assert.equal(p3, p4, 'newer connect promise not clobbered by the old finally')
+  assert.equal(p2 !== undefined, true)
+  assert.equal(FakeWebSocket.instances.length, 2, 'no parallel socket spawned')
+  client.close()
 })

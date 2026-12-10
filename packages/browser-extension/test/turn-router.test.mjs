@@ -97,3 +97,75 @@ test('abortTurn forwards MSG.WebAbortTurn with params and returns the send resul
   assert.equal(sent[0].message.type, MSG.WebAbortTurn)
   assert.deepEqual(sent[0].message.params, { runId: 'run-9', tabId: 7 })
 })
+
+function makeRouterTimed(sendImpl) {
+  const sent = []
+  const intervals = new Map()
+  const timeouts = new Map()
+  let seq = 0
+  const router = new TurnRouter({
+    sendToTab: async (tabId, message) => { sent.push({ tabId, message }); if (sendImpl) return sendImpl(tabId, message); return { accepted: true } },
+    setIntervalFn: (fn, ms) => { const id = ++seq; intervals.set(id, { fn, ms }); return id },
+    clearIntervalFn: (id) => intervals.delete(id),
+    setTimeoutFn: (fn, ms) => { const id = ++seq; timeouts.set(id, { fn, ms }); return id },
+    clearTimeoutFn: (id) => timeouts.delete(id),
+  })
+  return { router, sent, intervals, timeouts }
+}
+
+test('pending turn deadline fails the turn and clears keepalive', async () => {
+  const { router, intervals, timeouts } = makeRouterTimed()
+  const p = router.runTurn({ ...turnParams('run-d'), timeoutMs: 1000 })
+  assert.equal(timeouts.size, 1)
+  const [entry] = [...timeouts.values()]
+  assert.equal(entry.ms, 16000, 'deadline = timeoutMs + grace')
+  entry.fn()
+  await assert.rejects(p, /timed out/)
+  assert.equal(router.pendingCount, 0)
+  assert.equal(intervals.size, 0)
+})
+
+test('handleTabRemoved fails only that tab\'s pending turns', async () => {
+  const { router } = makeRouterTimed()
+  const p1 = router.runTurn(turnParams('run-t7'))
+  const p2 = router.runTurn({ ...turnParams('run-t8'), tabId: 8 })
+  router.handleTabRemoved(7)
+  await assert.rejects(p1, /Tab closed/)
+  assert.equal(router.pendingCount, 1)
+  router.complete('run-t8', { ...turnResult('run-t8'), tabId: 8 })
+  assert.equal((await p2).tabId, 8)
+})
+
+test('abortTurn settles the pending turn as aborted', async () => {
+  const { router, intervals, timeouts } = makeRouterTimed()
+  const p = router.runTurn(turnParams('run-a'))
+  await router.abortTurn({ runId: 'run-a', tabId: 7 })
+  const res = await p
+  assert.equal(res.stopReason, 'aborted')
+  assert.equal(router.pendingCount, 0)
+  assert.equal(intervals.size, 0)
+  assert.equal(timeouts.size, 0)
+})
+
+test('abortTurn settles the pending turn even when forwarding fails', async () => {
+  const { router } = makeRouterTimed(async () => { throw new Error('tab gone') })
+  // sendToTab failing on runTurn already fails it; use a fresh router whose
+  // first send succeeds and the abort send fails.
+  let sends = 0
+  const r2 = makeRouterTimed(async () => { sends += 1; if (sends > 1) throw new Error('tab gone'); return { accepted: true } })
+  void router
+  const p = r2.router.runTurn(turnParams('run-b'))
+  const res = await r2.router.abortTurn({ runId: 'run-b', tabId: 7 })
+  assert.equal((await p).stopReason, 'aborted')
+  assert.deepEqual(res, { ok: false, error: 'tab gone' })
+})
+
+test('duplicate runId supersedes the stale pending entry', async () => {
+  const { router } = makeRouterTimed()
+  const p1 = router.runTurn(turnParams('run-dup'))
+  const p2 = router.runTurn(turnParams('run-dup'))
+  await assert.rejects(p1, /Duplicate/)
+  assert.equal(router.pendingCount, 1)
+  router.complete('run-dup', turnResult('run-dup'))
+  assert.deepEqual(await p2, turnResult('run-dup'))
+})

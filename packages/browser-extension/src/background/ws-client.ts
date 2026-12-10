@@ -53,6 +53,8 @@ export interface WsClientOptions {
   readonly reconnectBaseMs?: number
   /** Reconnect delay cap. */
   readonly reconnectMaxMs?: number
+  /** Handshake request timeout; expiry drives the reconnect path (default 10000). */
+  readonly handshakeTimeoutMs?: number
   /** Notified on authenticated-state transitions (true after handshake). */
   readonly onStateChange?: (connected: boolean) => void
   /** Awaited right after a successful handshake (e.g. tab re-sync). */
@@ -89,6 +91,7 @@ export class WsClient {
   private reconnectTimer: TimerHandle | null = null
   private connectPromise: Promise<boolean> | null = null
   private authenticatedFlag = false
+  private connectGeneration = 0
   private reconnectAttempt = 0
   private rpcSeq = 0
   private readonly pending = new Map<string, PendingRpc>()
@@ -100,6 +103,7 @@ export class WsClient {
   private readonly extensionVersion: string
   private readonly reconnectBaseMs: number
   private readonly reconnectMaxMs: number
+  private readonly handshakeTimeoutMs: number
   private readonly onStateChange?: (connected: boolean) => void
   private readonly onAuthenticated?: () => Promise<void> | void
   private readonly setTimeoutFn: (fn: () => void, ms: number) => TimerHandle
@@ -116,6 +120,7 @@ export class WsClient {
     this.extensionVersion = options.extensionVersion ?? '0.1.0'
     this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000
     this.onStateChange = options.onStateChange
     this.onAuthenticated = options.onAuthenticated
     this.setTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms))
@@ -145,10 +150,13 @@ export class WsClient {
       return Promise.resolve(true)
     }
     if (this.connectPromise) return this.connectPromise
-    this.connectPromise = this.doConnect().finally(() => {
-      this.connectPromise = null
+    let tracked: Promise<boolean>
+    tracked = this.doConnect().finally(() => {
+      // Identity guard: a superseded attempt must not clear the newer one.
+      if (this.connectPromise === tracked) this.connectPromise = null
     })
-    return this.connectPromise
+    this.connectPromise = tracked
+    return tracked
   }
 
   /** Tear down the current socket (neutralising its close handler) and reconnect. */
@@ -173,6 +181,9 @@ export class WsClient {
 
   /** Stop heartbeat/reconnect machinery and close the socket for good. */
   close(): void {
+    // Invalidate any in-flight doConnect so its post-await steps bail out
+    // instead of resurrecting the connection after close().
+    this.connectGeneration += 1
     this.clearReconnectTimer()
     this.stopHeartbeat()
     const oldSocket = this.socket
@@ -180,6 +191,7 @@ export class WsClient {
     this.authenticatedFlag = false
     this.connectPromise = null
     this.rejectAllPending(new Error('WebSocket closed'))
+    this.emitState(false)
     if (oldSocket) {
       try {
         oldSocket.close()
@@ -287,7 +299,15 @@ export class WsClient {
     const every = intervalMs > 0 ? intervalMs : DEFAULT_HEARTBEAT_INTERVAL_MS
     this.heartbeatTimer = this.setIntervalFn(() => {
       if (this.authenticatedFlag && this.socket?.readyState === WS_OPEN) {
-        void this.request('ping').catch(() => undefined)
+        // Bounded ping: a hung/half-open socket times out here instead of
+        // accumulating forever-pending entries; closing drives reconnect.
+        void this.request('ping', undefined, { timeoutMs: every }).catch(() => {
+          try {
+            this.socket?.close()
+          } catch {
+            // ignore
+          }
+        })
       }
     }, every)
   }
@@ -348,9 +368,12 @@ export class WsClient {
   }
 
   private async doConnect(): Promise<boolean> {
+    const generation = ++this.connectGeneration
     const clientId =
       typeof this.clientIdOption === 'string' ? this.clientIdOption : await this.clientIdOption()
     const config = await this.store.load().catch(() => null)
+    // close()/a newer attempt bumped the generation while we awaited: bail.
+    if (generation !== this.connectGeneration) return false
     if (!config) return false
 
     this.clearReconnectTimer()
@@ -374,12 +397,16 @@ export class WsClient {
           return
         }
         try {
-          const res = await this.request<HandshakeResult>('handshake', {
-            token: config.token,
-            ...(config.sessionToken ? { sessionToken: config.sessionToken } : {}),
-            extensionVersion: this.extensionVersion,
-            clientId,
-          })
+          const res = await this.request<HandshakeResult>(
+            'handshake',
+            {
+              token: config.token,
+              ...(config.sessionToken ? { sessionToken: config.sessionToken } : {}),
+              extensionVersion: this.extensionVersion,
+              clientId,
+            },
+            { timeoutMs: this.handshakeTimeoutMs },
+          )
           if (this.socket !== ws) {
             settle(false)
             return
@@ -418,7 +445,7 @@ export class WsClient {
         this.handleMessage(ws, event)
       }) as never)
 
-      ws.addEventListener('close', ((ev: unknown) => {
+      ws.addEventListener('close', ((_ev: unknown) => {
         settle(false)
         // Ignore stale sockets that have already been replaced by a newer handshake.
         if (this.socket !== ws) return
@@ -427,12 +454,10 @@ export class WsClient {
         this.stopHeartbeat()
         this.rejectAllPending(new Error('WebSocket closed'))
         this.emitState(false)
-        // Do not tight-loop reconnect when the server explicitly rejected auth
-        // (e.g. DSH restarted and needs a fresh handshake).
-        const code = (ev as { code?: number } | null)?.code
-        if (code !== 4001) {
-          this.scheduleReconnect()
-        }
+        // Always schedule the backoff reconnect. After a 4001 the expired
+        // sessionToken has already been cleared, so retrying with the
+        // pairing token (or the next alarm) can recover without manual help.
+        this.scheduleReconnect()
       }) as never)
     })
   }

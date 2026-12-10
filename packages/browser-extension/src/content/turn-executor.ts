@@ -7,6 +7,7 @@
 
 import type { TabStatus, WebRunTurnParams, WebRunTurnResult } from '@dsh-web-agent/protocol'
 import type { LatestResponseSnapshot } from '../adapters/types.js'
+import { PageLock } from './page-lock.js'
 
 export type TurnExecutorStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
 
@@ -27,6 +28,8 @@ export interface TurnExecutorDeps {
   readonly setStatus: (text: string, level?: TurnExecutorStatusLevel, recordLog?: boolean) => void
   readonly sleep?: (ms: number) => Promise<void>
   readonly now?: () => number
+  /** Shared page lock (injected by the content entry); defaults to a private one. */
+  readonly pageLock?: PageLock
 }
 
 const STABLE_WINDOW_MS = 800
@@ -42,10 +45,12 @@ export class TurnExecutor {
   private activeAborted = false
   private readonly sleep: (ms: number) => Promise<void>
   private readonly now: () => number
+  private readonly pageLock: PageLock
 
   constructor(private readonly deps: TurnExecutorDeps) {
     this.sleep = deps.sleep ?? defaultSleep
     this.now = deps.now ?? Date.now
+    this.pageLock = deps.pageLock ?? new PageLock()
   }
 
   /** True while a Direction-B turn is executing. */
@@ -64,10 +69,30 @@ export class TurnExecutor {
   /** Drive one webpage generation to completion, abort, or timeout. */
   async runTurn(params: WebRunTurnParams): Promise<WebRunTurnResult> {
     const adapter = this.deps.adapter
+    // Mutual exclusion first: never touch active state while the page lock
+    // is held (e.g. by a Direction-A tool batch) — fail as busy instead.
+    const generation = this.pageLock.acquire('web-turn')
+    if (generation === null) {
+      return {
+        runId: params.runId,
+        tabId: params.tabId,
+        messageId: '',
+        text: '',
+        stopReason: 'error',
+        diagnostic: 'PAGE_BUSY: page is occupied by another execution (tool batch or web turn)',
+      }
+    }
     this.activeRunId = params.runId
     this.activeAborted = false
     this.deps.reportState('busy')
     this.deps.setStatus('正在执行 DSH 委派任务...', 'busy')
+    const abortedResult = (text: string): WebRunTurnResult => ({
+      runId: params.runId,
+      tabId: params.tabId,
+      messageId: '',
+      text,
+      stopReason: 'aborted',
+    })
 
     try {
       if (!adapter.isLoggedIn()) {
@@ -84,13 +109,21 @@ export class TurnExecutor {
 
       if (params.newChat && adapter.capabilities.newChat) {
         await adapter.startNewChat()
+        if (this.activeAborted) return abortedResult('')
         await this.sleep(600)
+        if (this.activeAborted) return abortedResult('')
       }
 
       const previous = adapter.readLatestResponse()
       await adapter.fillPrompt(params.prompt)
+      if (this.activeAborted) return abortedResult('')
       await this.sleep(150)
+      if (this.activeAborted) return abortedResult('')
       await adapter.submit()
+      if (this.activeAborted) {
+        await adapter.stop()
+        return abortedResult('')
+      }
 
       const deadline = this.now() + (params.timeoutMs ?? DEFAULT_TIMEOUT_MS)
       let lastText = ''
@@ -155,9 +188,13 @@ export class TurnExecutor {
         diagnostic: message,
       }
     } finally {
-      this.activeRunId = null
-      this.deps.setStatus('空闲', 'idle')
-      this.deps.reportState(adapter.isLoggedIn() ? 'idle' : 'logged_out')
+      // Generation-guarded cleanup: only clear state that is still ours.
+      if (this.activeRunId === params.runId) {
+        this.activeRunId = null
+        this.pageLock.release(generation)
+        this.deps.setStatus('空闲', 'idle')
+        this.deps.reportState(adapter.isLoggedIn() ? 'idle' : 'logged_out')
+      }
     }
   }
 }

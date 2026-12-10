@@ -234,6 +234,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  turnRouter.handleTabRemoved(tabId)
   pendingSessionByTabId.delete(tabId)
   if (activeTabs.delete(tabId) && wsClient.authenticated) {
     void wsClient.request('tab.unregister', { tabId }).catch(() => undefined)

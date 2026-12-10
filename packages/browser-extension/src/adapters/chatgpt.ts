@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { attachFilesToSite, isElementVisible, queryFirst, readInputText, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, queryFirstVisible, readInputText, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   '#prompt-textarea',
@@ -71,7 +71,7 @@ export const chatgptAdapter: SiteAdapter = {
   },
 
   async stop(): Promise<void> {
-    queryFirst<HTMLButtonElement>(STOP_SELECTORS)?.element.click()
+    queryFirstVisible<HTMLButtonElement>(STOP_SELECTORS)?.element.click()
   },
 
   async startNewChat(): Promise<void> {

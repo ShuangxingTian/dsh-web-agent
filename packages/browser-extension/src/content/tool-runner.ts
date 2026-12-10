@@ -22,6 +22,7 @@ import type { ToolsCallResponse } from '../shared/messages.js'
 import { formatToolResultsForWeb, parseToolCallsFromText, type ParsedWebToolCall } from './tool-parser.js'
 import { mergeReplyTexts, shouldDeferReply, splitFlushable } from './pending-replies.js'
 import { groupBlockReason, shouldAutoApprove, type PermissionMode, type ToolGroup } from './tool-policy.js'
+import type { PageLock } from './page-lock.js'
 
 export type ToolRunnerStatusLevel = 'paused' | 'idle' | 'busy' | 'warn' | 'error'
 
@@ -66,6 +67,10 @@ export interface ToolRunnerDeps {
   readonly reportState: (status: TabStatus) => void
   /** True while a Direction-B turn runs; the watcher defers to it. */
   readonly isTurnActive?: () => boolean
+  /** Shared page lock (preferred over isTurnActive when provided). */
+  readonly pageLock?: PageLock
+  /** Per-call bridge timeout; an expired call becomes an error result, not a wedged batch. */
+  readonly callTimeoutMs?: number
   readonly sleep?: (ms: number) => Promise<void>
   readonly now?: () => number
 }
@@ -78,6 +83,8 @@ interface PendingReply {
 }
 
 const STABLE_WINDOW_MS = 800
+const MAX_PROCESSED_KEYS = 500
+const DEFAULT_CALL_TIMEOUT_MS = 300_000
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -143,8 +150,56 @@ export class ToolRunner {
   private lastObservedKey = ''
   private lastObservedAt = 0
   private readonly processedKeys = new Set<string>()
-  private readonly pendingReplies: PendingReply[] = []
+  private pendingReplies: PendingReply[] = []
   private preexistingMessageId = ''
+  private callSeq = 0
+  private interruptResolve: (() => void) | null = null
+
+  /** Bounded FIFO membership: remember keys, forgetting the oldest past the cap. */
+  private markProcessed(key: string): void {
+    this.processedKeys.add(key)
+    while (this.processedKeys.size > MAX_PROCESSED_KEYS) {
+      const oldest = this.processedKeys.values().next().value as string | undefined
+      if (oldest === undefined) break
+      this.processedKeys.delete(oldest)
+    }
+  }
+
+  /**
+   * One bridge call raced against user interrupt and a bounded timeout.
+   * Interrupt/timeout resolve as a synthesized error response (never a
+   * wedged await); rpc rejections propagate to the per-call catch.
+   */
+  private async callToolWithGuard(
+    params: Parameters<ToolRunnerRpc['callTool']>[0],
+  ): Promise<ToolsCallResponse> {
+    const timeoutMs = this.deps.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let resolveInterrupt: () => void = () => undefined
+    const interruptPromise = new Promise<undefined>((resolve) => {
+      resolveInterrupt = () => resolve(undefined)
+    })
+    this.interruptResolve = resolveInterrupt
+    try {
+      const raced = await Promise.race([
+        this.rpc.callTool(params),
+        interruptPromise,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs)
+        }),
+      ])
+      if (raced !== undefined) return raced
+      return {
+        ok: false,
+        error: this.abortRequested
+          ? 'INTERRUPTED: tool call interrupted by user'
+          : `TOOL_CALL_TIMEOUT: exceeded ${timeoutMs}ms`,
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (this.interruptResolve === resolveInterrupt) this.interruptResolve = null
+    }
+  }
 
   private readonly adapter: ToolRunnerAdapter
   private readonly rpc: ToolRunnerRpc
@@ -175,12 +230,15 @@ export class ToolRunner {
     const initialKey = `${snapshot.messageId}:${snapshot.text.length}:${snapshot.text.slice(-64)}`
     this.lastObservedKey = initialKey
     this.lastObservedAt = this.now()
-    this.processedKeys.add(initialKey)
+    this.markProcessed(initialKey)
   }
 
   /** One watcher tick: detect a completed assistant message with tool calls. */
   pollOnce(): void {
-    if (this.running || this.pendingCalls !== null || this.deps.isTurnActive?.()) {
+    const pageHeld = this.deps.pageLock
+      ? this.deps.pageLock.owner() !== null
+      : this.deps.isTurnActive?.()
+    if (this.running || this.pendingCalls !== null || pageHeld) {
       return
     }
     const snap = this.adapter.readLatestResponse()
@@ -197,7 +255,7 @@ export class ToolRunner {
 
     const calls = parseToolCallsFromText(snap.text)
     if (calls.length === 0) return
-    this.processedKeys.add(key)
+    this.markProcessed(key)
 
     const mode = this.ui.getPermissionMode()
     const allAuto = calls.every((c) => shouldAutoApprove(mode, c.name, c.arguments))
@@ -232,6 +290,7 @@ export class ToolRunner {
       return
     }
     this.abortRequested = true
+    this.interruptResolve?.()
     this.ui.setStatus('正在中断工具执行...', 'warn', false)
     const targetSessionId = this.deps.getTargetSessionId()
     void this.rpc
@@ -242,6 +301,11 @@ export class ToolRunner {
   /** Deliver parked replies once the input box is free (floating-bar callback). */
   async flushPendingReplies(): Promise<void> {
     if (this.pendingReplies.length === 0) return
+    if (this.deps.pageLock?.owner() === 'web-turn') {
+      this.ui.appendLog('网页回合进行中，暂存回填延后', 'warn')
+      this.ui.setStatus('网页回合进行中，回填延后', 'warn', false)
+      return
+    }
     if (shouldDeferReply(this.adapter.getInputText?.() ?? '')) {
       this.ui.appendLog('请先发送或清空输入框中的内容后再点待回填', 'warn')
       this.ui.setStatus('输入框仍有内容，暂不能回填', 'warn', false)
@@ -249,13 +313,27 @@ export class ToolRunner {
     }
     const currentPath = this.deps.getPathname()
     const { eligible, dropped } = splitFlushable(this.pendingReplies, currentPath)
-    this.pendingReplies.length = 0
-    this.ui.setPendingReplyCount(0)
     if (dropped > 0) this.ui.appendLog('⚠ 已切换对话，丢弃 ' + dropped + ' 条暂存回填', 'warn')
-    if (eligible.length === 0) return
+    if (eligible.length === 0) {
+      this.pendingReplies = []
+      this.ui.setPendingReplyCount(0)
+      return
+    }
     const mergedText = mergeReplyTexts(eligible.map((r) => r.formattedText))
     const mergedAttachments = eligible.reduce<ToolAttachment[]>((acc, r) => acc.concat(r.attachments), [])
-    await this.deliverReply(mergedText, mergedAttachments, currentPath)
+    let delivered = false
+    try {
+      delivered = await this.deliverReply(mergedText, mergedAttachments, currentPath)
+    } catch (err) {
+      this.ui.appendLog('⚠ 暂存回填失败，已保留待重试：' + (err instanceof Error ? err.message : String(err)), 'warn')
+      delivered = false
+    }
+    if (delivered) {
+      // Dequeue only after successful delivery; failures keep the queue intact.
+      const deliveredSet = new Set(eligible)
+      this.pendingReplies = this.pendingReplies.filter((r) => !deliveredSet.has(r))
+    }
+    this.ui.setPendingReplyCount(this.pendingReplies.length)
   }
 
   private async deliverReply(
@@ -266,6 +344,14 @@ export class ToolRunner {
     if (this.deps.getPathname() !== sourcePathname) {
       this.ui.appendLog('⚠ 检测到已切换对话，已中止结果回填', 'warn')
       this.ui.setStatus('已切换对话，回填中止', 'warn', false)
+      return false
+    }
+    if (this.deps.pageLock?.owner() === 'web-turn') {
+      // A Direction-B turn owns the input: park instead of colliding.
+      this.pendingReplies.push({ formattedText, attachments, originPathname: sourcePathname })
+      this.ui.setPendingReplyCount(this.pendingReplies.length)
+      this.ui.appendLog('网页回合进行中，已暂存工具回填（点「待回填」发送）', 'warn')
+      this.ui.setStatus('已暂存工具回填（待回填）', 'warn', false)
       return false
     }
     if (attachments.length > 0) {
@@ -293,6 +379,14 @@ export class ToolRunner {
   /** Execute a batch of parsed calls in order, then reply into the chat. */
   async executeCalls(calls: readonly ParsedWebToolCall[]): Promise<void> {
     if (this.running || calls.length === 0) return
+    // Take the page lock for the whole batch. When a web turn holds it, the
+    // batch stays pending (approval flow keeps pendingCalls for a retry).
+    const generation = this.deps.pageLock?.acquire('tool-batch') ?? null
+    if (this.deps.pageLock && generation === null) {
+      this.ui.appendLog('页面正被网页回合占用，工具批次已延后', 'warn')
+      this.ui.setStatus('页面被占用，工具执行延后', 'warn', false)
+      return
+    }
     this.running = true
     const originPathname = this.deps.getPathname()
     const targetSessionId = this.deps.getTargetSessionId()
@@ -306,7 +400,7 @@ export class ToolRunner {
       let aborted = false
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i]
-        const callId = `web-${this.now()}-${i}`
+        const callId = `web-${this.now()}-${i}-${++this.callSeq}`
         const startedAt = this.now()
         const blockReason = groupBlockReason(call.name, call.arguments, groups)
         if (blockReason) {
@@ -318,13 +412,19 @@ export class ToolRunner {
         // Start log + top status: "name：summary" (busy). No aggregate "N tools" line.
         this.ui.setStatus(`${call.name}：${summarizeCall(call)}`, 'busy')
         this.ui.setExecuting(true)
-        const res = await this.rpc.callTool({
-          callId,
-          name: call.name,
-          args: call.arguments,
-          siteId: this.adapter.id,
-          ...(targetSessionId ? { targetSessionId } : {}),
-        })
+        let res: ToolsCallResponse
+        try {
+          res = await this.callToolWithGuard({
+            callId,
+            name: call.name,
+            args: call.arguments,
+            siteId: this.adapter.id,
+            ...(targetSessionId ? { targetSessionId } : {}),
+          })
+        } catch (err) {
+          // One call's failure must not discard the rest of the batch.
+          res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
         this.ui.setExecuting(false)
         this.activeCallId = null
         const elapsed = formatElapsed(this.now() - startedAt)
@@ -395,6 +495,7 @@ export class ToolRunner {
       this.abortRequested = false
       this.activeCallId = null
       this.ui.setExecuting(false)
+      if (generation !== null) this.deps.pageLock?.release(generation)
       this.deps.reportState(this.adapter.isLoggedIn() ? 'idle' : 'logged_out')
     }
   }

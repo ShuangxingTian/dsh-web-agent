@@ -1,5 +1,5 @@
 import type { LatestResponseSnapshot, SiteAdapter } from './types.js'
-import { attachFilesToSite, isElementVisible, queryFirst, readInputText, setPromptText, stableMessageId } from './types.js'
+import { attachFilesToSite, isElementVisible, queryFirst, queryFirstVisible, readInputText, setPromptText, stableMessageId } from './types.js'
 
 const PROMPT_SELECTORS = [
   'div.ql-editor[contenteditable="true"]',
@@ -78,7 +78,7 @@ export const geminiAdapter: SiteAdapter = {
   },
 
   async stop(): Promise<void> {
-    const match = queryFirst<HTMLButtonElement>(STOP_SELECTORS)
+    const match = queryFirstVisible<HTMLButtonElement>(STOP_SELECTORS)
     match?.element.click()
   },
 

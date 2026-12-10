@@ -104,6 +104,8 @@ export interface FloatingBarHandle {
   showPendingApproval(items: readonly PendingItem[]): void
   /** Hide the pending section and badge (also collapses the drawer). */
   hidePendingApproval(): void
+  /** Tear down: remove window listeners, clear timers, detach the host. */
+  destroy(): void
 }
 
 function persistTheme(theme: FloatingBarTheme): void {
@@ -133,10 +135,16 @@ function loadStoredTheme(cb: (theme: FloatingBarTheme) => void): void {
   }
 }
 
+let activeFloatingBarDestroy: (() => void) | null = null
+
 export function createFloatingBar(
   siteName: string,
   callbacks: FloatingBarCallbacks,
 ): FloatingBarHandle {
+  // Tear down the previous instance (listeners + timers) before replacing
+  // its host, so re-creation/hot-reload never stacks window listeners.
+  activeFloatingBarDestroy?.()
+  activeFloatingBarDestroy = null
   document.querySelectorAll('#dsh-web-agent-root').forEach((h) => h.remove())
   const host = document.createElement('div')
   host.id = 'dsh-web-agent-root'
@@ -500,10 +508,11 @@ export function createFloatingBar(
   pill.addEventListener('pointercancel', onPointerUp)
 
   // Keep the bar inside the viewport when the window is resized.
-  window.addEventListener('resize', () => {
+  const onWindowResize = (): void => {
     applyPosition(currentLeft, currentTop)
     positionDrawer()
-  })
+  }
+  window.addEventListener('resize', onWindowResize)
 
   // ---------------------------------------------------------------------
   // Buttons
@@ -710,6 +719,14 @@ export function createFloatingBar(
   loadLogs()
   setStatus('空闲', 'idle', false)
 
+  const destroy = (): void => {
+    window.removeEventListener('resize', onWindowResize)
+    stopPulse()
+    host.remove()
+    if (activeFloatingBarDestroy === destroy) activeFloatingBarDestroy = null
+  }
+  activeFloatingBarDestroy = destroy
+
   return {
     setStatus,
     appendLog,
@@ -722,5 +739,6 @@ export function createFloatingBar(
     setSessions,
     showPendingApproval,
     hidePendingApproval,
+    destroy,
   }
 }
