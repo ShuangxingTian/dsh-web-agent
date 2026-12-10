@@ -111,7 +111,7 @@ export class LocalWsGateway {
   }
 
   /** Issue a fresh one-time pairing token valid for ttlMs. */
-  mintHandshakeToken(ttlMs = 120_000): string {
+  mintHandshakeToken(ttlMs = 600_000): string {
     this.pruneHandshakeTokens()
     const token = randomBytes(24).toString('base64url')
     this.handshakeTokens.set(token, Date.now() + ttlMs)

@@ -200,7 +200,13 @@ function tryHandleHandshakeUrl(tabId: number, rawUrl?: string): void {
     handledHandshakeTokens.add(token)
     const wsUrl = `ws://127.0.0.1:${parsed.port}`
     void chrome.storage.local.set({ [STORAGE_KEY]: { url: wsUrl, token } }).then(async () => {
-      await wsClient.reconnectNow()
+      const paired = await wsClient.reconnectNow()
+      if (!paired) {
+        // Pairing failed (e.g. transient gateway hiccup): unmark the token
+        // so the next service-worker wake rescans this tab and retries.
+        handledHandshakeTokens.delete(token)
+        return
+      }
       const explicitTarget = parsed.searchParams.get('target') ?? undefined
       await focusOrOpenSiteTab(site, explicitTarget, true)
       await chrome.tabs.remove(tabId).catch(() => undefined)

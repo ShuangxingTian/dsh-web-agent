@@ -78,35 +78,99 @@ export function queryFirstVisible<T extends Element = HTMLElement>(
 }
 
 /**
- * Atomically write text into a prompt element: focus, select-all + delete
- * any existing draft, insert the new text, then read back and verify the
- * editor now holds exactly the intended text. For rich/contenteditable
- * editors prefer execCommand('insertText') so the framework's own state
- * stays in sync; otherwise fall back to textContent + a synthetic InputEvent.
+ * Normalize prompt text for read-back comparison: unify line endings, trim
+ * trailing whitespace per line, and drop blank lines. Rich editors (Quill)
+ * re-render paragraphs with different blank-line spacing than the source
+ * text, so an exact string comparison would falsely reject a perfect fill
+ * and fall through to a model-breaking textContent overwrite.
+ */
+export function normalizePromptText(value: string): string {
+  return stripZeroWidth(value)
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0)
+    .join('\n')
+    .trim()
+}
+
+/** Select all editor contents and delete them (best effort draft clearing). */
+function clearEditorContents(el: HTMLElement): void {
+  const selection = typeof window !== 'undefined' ? window.getSelection() : null
+  if (!selection) return
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  selection.removeAllRanges()
+  selection.addRange(range)
+  document.execCommand('delete', false, undefined)
+}
+
+function editorMatches(el: HTMLElement, text: string): boolean {
+  return normalizePromptText(readInputText(el)) === normalizePromptText(text)
+}
+
+/**
+ * Restore a collapsed caret at the very start of the editor. Deleting a
+ * full-contents selection leaves Quill's selection module dangling at a dead
+ * range; without this the following insertText is mangled (multi-line fills
+ * truncate to the first line).
+ */
+function restoreCaretToStart(el: HTMLElement): void {
+  try {
+    el.focus()
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null
+    if (!selection) return
+    const range = document.createRange()
+    range.setStart(el, 0)
+    range.collapse(true)
+    selection.removeAllRanges()
+    selection.addRange(range)
+  } catch {
+    // ignore: insertText will land wherever the selection is
+  }
+}
+
+/**
+ * Write text into a prompt element, keeping the editor's own document model
+ * in sync. Mirrors the proven pre-R3 mechanism: focus + one whole-text
+ * insertText. Draft clearing (select-all + delete) runs ONLY when the
+ * editor is non-empty, and the caret is restored to the start afterwards —
+ * an unconditional clear leaves Quill's selection broken and truncates
+ * multi-line fills. Never dispatch bare Enter keydowns (Gemini sends on
+ * Enter) and never overwrite a contenteditable via textContent (that
+ * desyncs Quill's Delta model); textContent remains only for plain inputs.
+ * A normalized read-back guards the result with one clear+retry.
  */
 export async function setPromptText(el: HTMLElement, text: string): Promise<void> {
   el.focus()
-  if (el.isContentEditable) {
-    try {
-      const selection = typeof window !== 'undefined' ? window.getSelection() : null
-      if (selection) {
-        const range = document.createRange()
-        range.selectNodeContents(el)
-        selection.removeAllRanges()
-        selection.addRange(range)
-        document.execCommand('delete', false, undefined)
-      }
-      const ok = document.execCommand('insertText', false, text)
-      if (ok) {
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }))
-        if (readInputText(el) === stripZeroWidth(text)) return
-      }
-    } catch {
-      // fall through to the textContent fallback
-    }
+  if (!el.isContentEditable) {
+    el.textContent = text
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }))
+    return
   }
-  el.textContent = text
-  el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }))
+  try {
+    if (readInputText(el)) {
+      clearEditorContents(el)
+      restoreCaretToStart(el)
+    }
+    const ok = document.execCommand('insertText', false, text)
+    if (ok) {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }))
+      if (editorMatches(el, text)) return
+    }
+    // One retry: clear whatever partial content landed, restore the caret,
+    // and insert the whole text again.
+    if (readInputText(el)) {
+      clearEditorContents(el)
+      restoreCaretToStart(el)
+    }
+    const retryOk = document.execCommand('insertText', false, text)
+    if (retryOk) {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text }))
+    }
+  } catch {
+    // Leave the editor as-is rather than breaking its internal model.
+  }
 }
 
 /**

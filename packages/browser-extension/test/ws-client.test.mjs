@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { WsClient, WsRpcError } from '../dist/background/ws-client.js'
 
@@ -363,4 +364,11 @@ test('connectPromise identity survives a superseded attempt settling', async () 
   assert.equal(p2 !== undefined, true)
   assert.equal(FakeWebSocket.instances.length, 2, 'no parallel socket spawned')
   client.close()
+})
+
+test('built SW bundle has no bare protocol specifier (Chromium cannot resolve it)', () => {
+  const sw = readFileSync(new URL('../dist/background/ws-client.js', import.meta.url), 'utf8')
+  assert.ok(!sw.includes("from '@dsh-web-agent/protocol'"), 'bare specifier must be vendored away')
+  assert.ok(sw.includes("from '../shared/protocol.js'"), 'rewritten to the vendored relative import')
+  assert.ok(existsSync(new URL('../dist/shared/protocol.js', import.meta.url)), 'vendored protocol runtime exists')
 })
