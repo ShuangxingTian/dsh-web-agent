@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createDelegateManager } from '../dist/bridge/delegate-manager.js'
+import { createDelegateManager, executeMainAgentDelegation } from '../dist/bridge/delegate-manager.js'
 
 const tick = () => new Promise((r) => setImmediate(r))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -90,9 +90,10 @@ test('session cancel finishing after natural completion does not overwrite termi
   const idleResolvers = []
   const sessionAgent = {
     id: 's',
-    status: 'running',
+    // Starts idle (entry busy-check passes); the delegation followup flips it running.
+    status: 'idle',
     session: { id: 's', header: { cwd: 'D:/p' } },
-    followup() {},
+    followup() { this.status = 'running' },
     whenIdle: () => new Promise((r) => idleResolvers.push(r)),
     cancel() {},
   }
@@ -113,4 +114,103 @@ test('session cancel finishing after natural completion does not overwrite termi
   assert.equal(job.status, 'completed', 'terminal state not overwritten')
   assert.equal(job.cancelRequested, false)
   manager.dispose()
+})
+
+// --- on_busy matrix (session steer / queue, fail-closed reject) ---
+
+const sig = () => new AbortController().signal
+
+function busyAgent(calls, overrides = {}) {
+  return {
+    id: 'a',
+    status: 'running',
+    session: { id: 'a', seq: 3, header: { cwd: 'D:/p' } },
+    steer: (m) => calls.steer.push(m),
+    send: (m, t, w) => calls.send.push([m, t, w]),
+    followup: (m) => calls.followup.push(m),
+    whenIdle: async () => {},
+    inbox: { nextStep: [{}], nextTurn: [{}, {}] },
+    ...overrides,
+  }
+}
+const mkCalls = () => ({ steer: [], send: [], followup: [] })
+
+test('on_busy=steer on a busy session injects next-step and returns structured result', async () => {
+  const calls = mkCalls()
+  const res = await executeMainAgentDelegation(busyAgent(calls), undefined, { task: 'correct course', on_busy: 'steer' }, sig())
+  assert.equal(res.isError, false)
+  const parsed = JSON.parse(res.text)
+  assert.equal(parsed.status, 'steered')
+  assert.equal(parsed.target, 'next-step')
+  assert.deepEqual(parsed.inbox, { nextStep: 1, nextTurn: 2 })
+  assert.equal(calls.steer.length, 1)
+  assert.ok(calls.steer[0].content[0].text.includes('correct course'))
+  assert.equal(calls.followup.length, 0)
+})
+
+test('on_busy=steer falls back to send(next-step) on send-only agents', async () => {
+  const calls = mkCalls()
+  const agent = busyAgent(calls, { steer: undefined })
+  const res = await executeMainAgentDelegation(agent, undefined, { task: 't', on_busy: 'steer' }, sig())
+  assert.equal(JSON.parse(res.text).status, 'steered')
+  assert.equal(calls.send.length, 1)
+  assert.equal(calls.send[0][1], 'next-step')
+  assert.equal(calls.send[0][2], true)
+})
+
+test('on_busy=steer without steer/send returns STEER_UNAVAILABLE', async () => {
+  const calls = mkCalls()
+  const agent = busyAgent(calls, { steer: undefined, send: undefined })
+  const res = await executeMainAgentDelegation(agent, undefined, { task: 't', on_busy: 'steer' }, sig())
+  assert.equal(res.isError, true)
+  assert.match(res.text, /STEER_UNAVAILABLE:/)
+})
+
+test('on_busy=queue on a busy session queues next-turn and returns structured result', async () => {
+  const calls = mkCalls()
+  const res = await executeMainAgentDelegation(busyAgent(calls), undefined, { task: 'later please', on_busy: 'queue' }, sig())
+  assert.equal(res.isError, false)
+  const parsed = JSON.parse(res.text)
+  assert.equal(parsed.status, 'queued')
+  assert.equal(parsed.target, 'next-turn')
+  assert.deepEqual(parsed.inbox, { nextStep: 1, nextTurn: 2 })
+  assert.equal(calls.followup.length, 1)
+  assert.equal(calls.steer.length, 0)
+})
+
+test('on_busy=queue without followup/send returns MAIN_AGENT_UNAVAILABLE', async () => {
+  const calls = mkCalls()
+  const agent = busyAgent(calls, { followup: undefined, send: undefined })
+  const res = await executeMainAgentDelegation(agent, undefined, { task: 't', on_busy: 'queue' }, sig())
+  assert.equal(res.isError, true)
+  assert.match(res.text, /MAIN_AGENT_UNAVAILABLE:/)
+  assert.equal(calls.steer.length, 0, 'queue must not steer as a fallback')
+})
+
+test('on_busy default (reject) on a busy session keeps SESSION_BUSY and delivers nothing', async () => {
+  const calls = mkCalls()
+  const res = await executeMainAgentDelegation(busyAgent(calls), undefined, { task: 't' }, sig())
+  assert.equal(res.isError, true)
+  assert.match(res.text, /SESSION_BUSY:/)
+  assert.equal(calls.steer.length + calls.send.length + calls.followup.length, 0)
+})
+
+test('on_busy=steer on an idle session runs the normal session flow', async () => {
+  const calls = mkCalls()
+  const agent = busyAgent(calls, { status: 'idle' })
+  const res = await executeMainAgentDelegation(agent, undefined, { task: 't', on_busy: 'steer' }, sig())
+  assert.equal(res.isError, false)
+  assert.equal(calls.followup.length, 1, 'normal followup flow')
+  assert.equal(calls.steer.length, 0, 'steer not used when idle')
+})
+
+test('isolated mode rejects on_busy queue/steer outright', async () => {
+  let activations = 0
+  const svc = fakeSubagents({ result: okResult, dispose: async () => { activations += 1 } })
+  for (const onBusy of ['queue', 'steer']) {
+    const res = await executeMainAgentDelegation(agent, svc, { task: 't', mode: 'isolated', on_busy: onBusy }, sig())
+    assert.equal(res.isError, true)
+    assert.match(res.text, /ON_BUSY_UNSUPPORTED:/)
+  }
+  assert.equal(activations, 0, 'isolated child never started')
 })

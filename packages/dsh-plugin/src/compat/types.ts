@@ -37,6 +37,14 @@ export interface DshSessionEventLike {
   }
 }
 
+/** User message shape accepted by followup/steer/inject/send on the host Agent. */
+export interface DshUserMessage {
+  readonly id: string
+  readonly role: 'user'
+  readonly content: readonly DshContentBlock[]
+  readonly source: { readonly kind: string }
+}
+
 /** Minimal DSH Agent handle: authorizes tool execution and optionally accepts main-agent follow-ups. */
 export interface DshAgent {
   readonly id: string
@@ -61,12 +69,18 @@ export interface DshAgent {
   readonly ctx?: {
     on?(event: string, listener: (...args: unknown[]) => void): () => void
   }
-  followup?(message: {
-    readonly id: string
-    readonly role: 'user'
-    readonly content: readonly DshContentBlock[]
-    readonly source: { readonly kind: string }
-  }): void
+  followup?(message: DshUserMessage): void
+  /** rc.5: inject into the currently running turn (next-step). */
+  steer?(message: DshUserMessage): void
+  /** rc.5: queue a message for a later step/turn. */
+  inject?(message: DshUserMessage): void
+  /** rc.5 unified delivery: target 'next-step' (steer) or 'next-turn' (queue). */
+  send?(message: DshUserMessage, target: 'next-turn' | 'next-step', wakeup: boolean): void
+  /** rc.5 queued inbox buckets, when the host exposes them. */
+  readonly inbox?: {
+    readonly nextTurn?: readonly unknown[]
+    readonly nextStep?: readonly unknown[]
+  }
   whenIdle?(): Promise<void>
   /** Real DSH host cancellation (aborts the active turn/tool loop). */
   cancel?(cause: { readonly kind: string; readonly reason?: string }, options?: { readonly keepInbox?: boolean }): void

@@ -317,8 +317,18 @@ export function registerToolBridge(
 
         if (isDelegateCall) {
           const delegateMode = params.args?.mode === 'isolated' ? 'isolated' : 'session'
+          const onBusy = params.args?.on_busy === 'steer' || params.args?.on_busy === 'queue' ? params.args.on_busy : 'reject'
+          if (delegateMode === 'isolated' && onBusy !== 'reject') {
+            return await spill.finalize(
+              params.callId,
+              'ON_BUSY_UNSUPPORTED: on_busy "' + onBusy + '" is only supported in session mode; isolated runs cannot steer or queue onto a running turn.',
+              true,
+            )
+          }
           // Never silently queue a second session-mode delegation on a busy session.
-          if (delegateMode === 'session' && (agentStatus(agent) === 'running' || delegateManager.hasRunningSessionJob(sessionIdOf(agent)))) {
+          // on_busy steer/queue are explicit opt-ins handled by the delegate
+          // execution path (immediate structured steered/queued results).
+          if (delegateMode === 'session' && onBusy === 'reject' && (agentStatus(agent) === 'running' || delegateManager.hasRunningSessionJob(sessionIdOf(agent)))) {
             return await spill.finalize(
               params.callId,
               'SESSION_BUSY: 当前会话正在运行其他任务，无法再执行 session 模式委派。请等待其完成、先取消，或改用 mode="isolated"。',

@@ -42,6 +42,12 @@ export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
         description:
           'Set true to run the delegation in the background and return a jobId immediately (for long compile/simulation/synthesis tasks). Poll with dsh_delegate_status. Works for both modes and supports concurrent isolated jobs.',
       },
+      on_busy: {
+        type: 'string',
+        enum: ['reject', 'queue', 'steer'],
+        description:
+          'Only for mode="session" when the bound session is busy (default "reject" returns SESSION_BUSY). "steer" injects into the current running turn (next-step) and returns immediately; "queue" appends to the next turn (next-turn) and returns immediately.',
+      },
     },
     required: ['task'],
   },

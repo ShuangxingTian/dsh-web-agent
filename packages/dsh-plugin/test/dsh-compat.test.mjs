@@ -3,10 +3,14 @@ import test from 'node:test'
 import {
   assistantStreamText,
   cancelAgent,
+  canFollowup,
+  canSteer,
   delegationDepthOf,
   detectPresentationMode,
   executeTools,
   extractVisibleAssistantText,
+  followupAgent,
+  getAgentInboxCounts,
   getSkillDefinition,
   inspectHostCapabilities,
   isModelInvocableSkill,
@@ -19,6 +23,7 @@ import {
   resolveSandboxMode,
   resolveService,
   startIsolatedRun,
+  steerAgent,
   subagentsFacadeFromService,
   getSubagents,
   assembleToolNames,
@@ -279,4 +284,46 @@ test('startIsolatedRun (#3): passes maxDepth = parentDepth + 1 on both APIs', as
   })
   assert.equal(started2.ok, true)
   assert.equal(legacyReq.maxDepth, 1)
+})
+
+const steerMsg = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'hi' }], source: { kind: 'web-ai' } }
+
+test('canSteer/steerAgent: native steer preferred, send(next-step) fallback, else false', () => {
+  const calls = []
+  const both = {
+    steer: (m) => calls.push(['steer', m]),
+    send: (m, t, w) => calls.push(['send', m, t, w]),
+  }
+  assert.equal(canSteer(both), true)
+  assert.equal(steerAgent(both, steerMsg), true)
+  assert.deepEqual(calls, [['steer', steerMsg]])
+
+  const sendCalls = []
+  const sendOnly = { send: (m, t, w) => sendCalls.push([m, t, w]) }
+  assert.equal(canSteer(sendOnly), true)
+  assert.equal(steerAgent(sendOnly, steerMsg), true)
+  assert.deepEqual(sendCalls, [[steerMsg, 'next-step', true]])
+
+  assert.equal(canSteer({}), false)
+  assert.equal(steerAgent({}, steerMsg), false)
+  assert.equal(steerAgent({ steer: () => { throw new Error('host boom') } }, steerMsg), false)
+})
+
+test('followupAgent falls back to send(next-turn); canFollowup covers send-only agents', () => {
+  const sendCalls = []
+  const sendOnly = { send: (m, t, w) => sendCalls.push([m, t, w]) }
+  assert.equal(canFollowup(sendOnly), true)
+  assert.equal(followupAgent(sendOnly, steerMsg), true)
+  assert.deepEqual(sendCalls, [[steerMsg, 'next-turn', true]])
+  assert.equal(canFollowup({}), false)
+  assert.equal(followupAgent({}, steerMsg), false)
+  const followups = []
+  assert.equal(followupAgent({ followup: (m) => followups.push(m) }, steerMsg), true)
+  assert.equal(followups.length, 1)
+})
+
+test('getAgentInboxCounts counts buckets and tolerates missing/non-array inbox', () => {
+  assert.deepEqual(getAgentInboxCounts({}), { nextStep: 0, nextTurn: 0 })
+  assert.deepEqual(getAgentInboxCounts({ inbox: { nextStep: [1, 2], nextTurn: [1] } }), { nextStep: 2, nextTurn: 1 })
+  assert.deepEqual(getAgentInboxCounts({ inbox: { nextStep: 'nope' } }), { nextStep: 0, nextTurn: 0 })
 })

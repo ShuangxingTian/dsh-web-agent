@@ -3,9 +3,9 @@
 import type { SessionSummary } from '@dsh-web-agent/protocol'
 import type {
   DshAgent,
-  DshContentBlock,
   DshSessionEventLike,
   DshSessionTitleService,
+  DshUserMessage,
   AgentRegistryLike,
 } from './types.js'
 import { getAgentRegistry, resolveService, titleOfSession } from './services.js'
@@ -150,25 +150,59 @@ export function summarizeSessions(ctx: unknown, titleService?: DshSessionTitleSe
 // ---------------------------------------------------------------------------
 
 export function canFollowup(agent: DshAgent): boolean {
-  return typeof agent.followup === 'function'
+  return typeof agent.followup === 'function' || typeof agent.send === 'function'
+}
+
+/** True when the agent accepts next-step steering (steer(), or send(next-step)). */
+export function canSteer(agent: DshAgent): boolean {
+  return typeof agent.steer === 'function' || typeof agent.send === 'function'
+}
+
+/**
+ * Steer the currently running turn: prefer native steer(), fall back to
+ * send(message, 'next-step', true). Returns false when neither exists or
+ * the host call throws — callers must not fake success.
+ */
+export function steerAgent(agent: DshAgent, message: DshUserMessage): boolean {
+  try {
+    if (typeof agent.steer === 'function') {
+      agent.steer(message)
+      return true
+    }
+    if (typeof agent.send === 'function') {
+      agent.send(message, 'next-step', true)
+      return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** Queued inbox bucket sizes (0 when the host exposes no inbox). */
+export function getAgentInboxCounts(agent: DshAgent): { nextStep: number; nextTurn: number } {
+  const count = (bucket: readonly unknown[] | undefined): number =>
+    Array.isArray(bucket) ? bucket.length : 0
+  return {
+    nextStep: count(agent.inbox?.nextStep),
+    nextTurn: count(agent.inbox?.nextTurn),
+  }
 }
 
 export function canAwaitIdle(agent: DshAgent): boolean {
   return typeof agent.whenIdle === 'function'
 }
 
-export function followupAgent(
-  agent: DshAgent,
-  message: {
-    readonly id: string
-    readonly role: 'user'
-    readonly content: readonly DshContentBlock[]
-    readonly source: { readonly kind: string }
-  },
-): boolean {
-  if (typeof agent.followup !== 'function') return false
-  agent.followup(message)
-  return true
+export function followupAgent(agent: DshAgent, message: DshUserMessage): boolean {
+  if (typeof agent.followup === 'function') {
+    agent.followup(message)
+    return true
+  }
+  if (typeof agent.send === 'function') {
+    agent.send(message, 'next-turn', true)
+    return true
+  }
+  return false
 }
 
 /** Wait for agent quiescence, polling status when whenIdle is unavailable. */

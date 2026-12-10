@@ -8,11 +8,14 @@ import {
   agentStatus,
   canAwaitIdle,
   canFollowup,
+  canSteer,
   cancelAgent,
   followupAgent,
+  getAgentInboxCounts,
   sessionIdOf,
   sessionSeq,
   snapshotEvents,
+  steerAgent,
   tryCancelAgentSync,
   whenAgentIdle,
 } from '../compat/agent.js'
@@ -33,6 +36,7 @@ import type {
   DshContentBlock,
   DshSessionEventLike,
   DshSubagentRunner,
+  DshUserMessage,
 } from '../compat/types.js'
 
 export interface DelegateJob {
@@ -71,6 +75,16 @@ function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
       },
     )
   })
+}
+
+/** Shared web-ai user-message construction for followup/steer/queue deliveries. */
+function buildUserMessage(text: string): DshUserMessage {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'web-ai' },
+  }
 }
 
 function buildDelegationPrompt(rawTask: string, rawContext: string): string[] {
@@ -165,8 +179,59 @@ export async function executeMainAgentDelegation(
   }
   const rawContext = typeof args?.context === 'string' ? args.context.trim() : ''
   const mode = args?.mode === 'isolated' ? 'isolated' : 'session'
+  const onBusy = args?.on_busy === 'steer' || args?.on_busy === 'queue' ? args.on_busy : 'reject'
   if (mode === 'isolated') {
+    if (onBusy !== 'reject') {
+      return {
+        text: 'ON_BUSY_UNSUPPORTED: on_busy "' + onBusy + '" is only supported in session mode; isolated runs cannot steer or queue onto a running turn.',
+        isError: true,
+      }
+    }
     return await executeIsolatedDelegation(agent, subagents, rawTask, rawContext, signal, options.isolatedProviderExclude, options.isolatedDisposeTimeoutMs)
+  }
+  // Busy-session handling precedes the availability gate: steering needs no
+  // idle-wait, and queueing needs no whenIdle. Fail-closed default 'reject'
+  // preserves the historical SESSION_BUSY behaviour.
+  if (agentStatus(agent) === 'running') {
+    const promptText = buildDelegationPrompt(rawTask, rawContext).join('\n')
+    if (onBusy === 'steer') {
+      if (!canSteer(agent) || !steerAgent(agent, buildUserMessage(promptText))) {
+        return {
+          text: 'STEER_UNAVAILABLE: active DSH Agent exposes no steer()/send(next-step) API for next-step injection.',
+          isError: true,
+        }
+      }
+      return {
+        text: JSON.stringify({
+          status: 'steered',
+          target: 'next-step',
+          inbox: getAgentInboxCounts(agent),
+          note: '已注入当前运行轮次（next-step）：模型将在当前回合内处理该插话；无独立 jobId，不要轮询 dsh_delegate_status。',
+        }),
+        isError: false,
+      }
+    }
+    if (onBusy === 'queue') {
+      if (!canFollowup(agent) || !followupAgent(agent, buildUserMessage(promptText))) {
+        return {
+          text: 'MAIN_AGENT_UNAVAILABLE: active DSH Agent does not expose followup()/send(next-turn) for queueing.',
+          isError: true,
+        }
+      }
+      return {
+        text: JSON.stringify({
+          status: 'queued',
+          target: 'next-turn',
+          inbox: getAgentInboxCounts(agent),
+          note: '已排入下一轮（next-turn）：将在当前轮结束后自动执行；无独立 jobId，不要轮询 dsh_delegate_status。',
+        }),
+        isError: false,
+      }
+    }
+    return {
+      text: 'SESSION_BUSY: 当前会话正在运行其他任务，无法再执行 session 模式委派。请等待其完成、先取消，或改用 mode="isolated"。',
+      isError: true,
+    }
   }
   if (!canFollowup(agent) || !canAwaitIdle(agent)) {
     return {
@@ -197,12 +262,7 @@ export async function executeMainAgentDelegation(
   const unsubscribe = subscribeSessionEvents(agent, foldEvent)
 
   try {
-    followupAgent(agent, {
-      id: randomUUID(),
-      role: 'user',
-      content: [{ type: 'text', text: promptParts.join('\n') }],
-      source: { kind: 'web-ai' },
-    })
+    followupAgent(agent, buildUserMessage(promptParts.join('\n')))
 
     // Converge until both the main agent and any subagents it spawned settle.
     while (!signal.aborted) {

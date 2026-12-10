@@ -154,6 +154,9 @@ test('dsh_delegate capability notes describe isolated/session modes, SESSION_BUS
   assert.ok(prompt.includes('dsh_delegate_status(job_id, wait_ms≤300000)'), 'status polling note')
   assert.ok(prompt.includes('running / completed / failed / cancelled'), 'status value list')
   assert.ok(prompt.includes('elapsedMs'), 'elapsedMs mention')
+  assert.ok(prompt.includes('on_busy（仅 session 且会话正忙时）'), 'on_busy guidance')
+  assert.ok(prompt.includes('"steer" 直接插话到当前运行轮次纠偏'), 'steer wording')
+  assert.ok(prompt.includes('"queue" 排入下一轮自动接续'), 'queue wording')
 })
 
 test('dsh_delegate_cancel note describes real session abort / isolated dispose semantics', () => {
@@ -188,7 +191,7 @@ test('no async/status/cancel capability text leaks into section 1 (no duplicate 
   assert.ok(!s1.includes('dsh_delegate_status'), 'section 1 must not repeat status tool detail')
   assert.ok(!s1.includes('dsh_delegate_cancel'), 'section 1 must not repeat cancel tool detail')
   assert.ok(!s1.includes('SESSION_BUSY'), 'section 1 must not repeat SESSION_BUSY')
-  assert.equal(prompt.split('SESSION_BUSY').length - 1, 1, 'SESSION_BUSY should appear exactly once')
+  assert.equal(prompt.split('SESSION_BUSY').length - 1, 2, 'SESSION_BUSY appears in the session-mode bullet and the on_busy bullet only')
   assert.equal(prompt.split('CANCEL_FAILED').length - 1, 1, 'CANCEL_FAILED should appear exactly once')
   assert.equal(prompt.split('wait_ms≤300000').length - 1, 1, 'status polling wording should appear exactly once')
 })
