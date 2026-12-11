@@ -89,9 +89,9 @@ test('DEFAULT_MAX_RESULT_CHARS is the historical 12000 default', () => {
   assert.equal(DEFAULT_MAX_RESULT_CHARS, 12000)
 })
 
-test('dsh_delegate_status wait_ms cap is 60000 (60 seconds, tightened)', () => {
-  assert.match(DSH_DELEGATE_STATUS_SCHEMA.description, /wait_ms \(max 60000\)/)
-  assert.match(DSH_DELEGATE_STATUS_SCHEMA.parameters.properties.wait_ms.description, /capped at 60000/)
+test('dsh_delegate_status wait_ms cap is 300000 (5 minutes)', () => {
+  assert.match(DSH_DELEGATE_STATUS_SCHEMA.description, /wait_ms \(max 300000\)/)
+  assert.match(DSH_DELEGATE_STATUS_SCHEMA.parameters.properties.wait_ms.description, /capped at 300000/)
 })
 
 test('dsh_ptc schema: function-body code transport, code required', () => {

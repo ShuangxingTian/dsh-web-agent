@@ -151,7 +151,7 @@ test('dsh_delegate capability notes describe isolated/session modes, SESSION_BUS
   assert.ok(prompt.includes('零污染'), 'zero-pollution wording')
   assert.ok(prompt.includes('context：传 2–5 行增量简报'), 'context delta brief wording')
   assert.ok(prompt.includes('async: true'), 'async note')
-  assert.ok(prompt.includes('dsh_delegate_status(job_id, wait_ms≤60000)'), 'status polling note')
+  assert.ok(prompt.includes('dsh_delegate_status(job_id, wait_ms≤300000)'), 'status polling note')
   assert.ok(prompt.includes('stepCount / lastTool / lastStep / inbox'), 'running progress fields note')
   assert.ok(prompt.includes('同轮多个 isolated 块真并行执行并按原序汇总'), 'parallel isolated note')
   assert.ok(prompt.includes('控制旁路：dsh_delegate_cancel、dsh_delegate_status 与 on_busy'), 'control bypass note')
@@ -198,7 +198,7 @@ test('no async/status/cancel capability text leaks into section 1 (no duplicate 
   assert.ok(!s1.includes('SESSION_BUSY'), 'section 1 must not repeat SESSION_BUSY')
   assert.equal(prompt.split('SESSION_BUSY').length - 1, 2, 'SESSION_BUSY appears in the session-mode bullet and the on_busy bullet only')
   assert.equal(prompt.split('CANCEL_FAILED').length - 1, 1, 'CANCEL_FAILED should appear exactly once')
-  assert.equal(prompt.split('wait_ms≤60000').length - 1, 1, 'status polling wording should appear exactly once')
+  assert.equal(prompt.split('wait_ms≤300000').length - 1, 1, 'status polling wording should appear exactly once')
 })
 
 test('buildToolsSystemPrompt renders sections from a full ToolsListResult (no PTC / presentationMode noise)', () => {

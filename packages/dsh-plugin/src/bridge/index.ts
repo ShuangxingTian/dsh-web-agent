@@ -343,7 +343,7 @@ export function registerToolBridge(
         if (isDelegateStatusCall) {
           const jobId = typeof params.args?.job_id === 'string' ? params.args.job_id : ''
           const waitMs = typeof params.args?.wait_ms === 'number'
-            ? Math.max(0, Math.min(params.args.wait_ms, 60000))
+            ? Math.max(0, Math.min(params.args.wait_ms, 300000))
             : 0
           // No job_id: inspect the bound main session live status instead.
           if (!jobId) {

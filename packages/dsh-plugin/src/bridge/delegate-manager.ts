@@ -254,7 +254,7 @@ export async function inspectSessionStatus(
     }
     return base
   }
-  const clampedWait = Number.isFinite(waitMs) ? Math.max(0, Math.min(waitMs, 60_000)) : 0
+  const clampedWait = Number.isFinite(waitMs) ? Math.max(0, Math.min(waitMs, 300_000)) : 0
   if (clampedWait <= 0 || agentStatus(agent) !== 'running') return build()
   let timer: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined

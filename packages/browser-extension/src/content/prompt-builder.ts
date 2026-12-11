@@ -247,7 +247,7 @@ export function buildToolsSystemPrompt(
     capabilityNotes.push('  · context：传 2–5 行增量简报（两次委派之间新增的决策、观察或文件改动），避免信息断层。')
     if (hasDelegateStatus) {
       capabilityNotes.push('  · 主会话状态先行：调用 dsh_delegate(mode: "session") 前可先用 dsh_delegate_status()（省略 job_id）查询绑定主会话状态；空闲直接发，忙碌时用 wait_ms 等待空闲、on_busy: "steer" 纠偏、on_busy: "queue" 接续下轮、dsh_delegate_cancel 中止，或改用 mode: "isolated"。')
-      capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤60000) 轮询，running 时含 elapsedMs 与进度字段（stepCount / lastTool / lastStep / inbox），完成时返回 running / completed / failed / cancelled 及结果。')
+      capabilityNotes.push('  · async: true：后台执行并立即返回 jobId；用 dsh_delegate_status(job_id, wait_ms≤300000) 轮询，running 时含 elapsedMs 与进度字段（stepCount / lastTool / lastStep / inbox），完成时返回 running / completed / failed / cancelled 及结果。')
     }
   }
   if (hasDelegateCancel) {

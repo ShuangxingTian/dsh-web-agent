@@ -57,7 +57,7 @@ export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
 export const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
   name: DSH_DELEGATE_STATUS_TOOL_NAME,
   description:
-    'Poll an async dsh_delegate job by job_id; optional wait_ms (max 60000) blocks until it finishes. Returns status, elapsedMs, and the full result once completed. Omit job_id to inspect the bound DSH main session live status (idle/running, agentPreset, lastTurn) instead; wait_ms then blocks until the session goes idle.',
+    'Poll an async dsh_delegate job by job_id; optional wait_ms (max 300000) blocks until it finishes. Returns status, elapsedMs, and the full result once completed. Omit job_id to inspect the bound DSH main session live status (idle/running, agentPreset, lastTurn) instead; wait_ms then blocks until the session goes idle.',
   parameters: {
     type: 'object',
     properties: {
@@ -65,7 +65,7 @@ export const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
         type: 'string',
         description: 'Optional. The jobId returned by dsh_delegate({ async: true }). Omit to query the bound session live status.',
       },
-      wait_ms: { type: 'number', description: 'Optional max wait in milliseconds (capped at 60000).' },
+      wait_ms: { type: 'number', description: 'Optional max wait in milliseconds (capped at 300000).' },
     },
   },
 }
