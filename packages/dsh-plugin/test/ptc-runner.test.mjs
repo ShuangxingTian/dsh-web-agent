@@ -6,7 +6,13 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-import { executePtcTool } from '../dist/bridge/ptc-runner.js'
+import {
+  collectPtcOutputText,
+  executePtcTool,
+  hasTopLevelReturn,
+  isReturnStatementError,
+  wrapPtcProgram,
+} from '../dist/bridge/ptc-runner.js'
 
 // Note: subcalls exercise compat executeNativeTools against a fake tools
 // service. In this repo the host pipeline module is not installed, so the
@@ -61,7 +67,9 @@ test('executePtcTool: one-shot request without stateOwner, tools-only bindings, 
   assert.equal(out.isError, false)
   assert.equal(out.text, 'hello\ndone')
   const req = runtime.captured.request
-  assert.equal(req.program, 'return 1')
+  // No programFormat on the fake (0.3.0-rc.1 default): a top-level return
+  // is auto-wrapped so repl/script runtimes accept it.
+  assert.equal(req.program, 'await (async () => {\nreturn 1\n})()')
   assert.equal('stateOwner' in req, false, 'one-shot runs must never pass the agent (or anything) as stateOwner')
   assert.equal(req.bindings.length, 1)
   assert.equal(req.bindings[0].global, 'tools')
@@ -237,4 +245,130 @@ test('executePtcTool: sandbox denied without a run error is surfaced as an error
   assert.ok(out.text.includes('PTC_SANDBOX_DENIED'), 'denied marker present: ' + out.text)
   assert.ok(out.text.includes('partial'))
   assert.ok(!out.text.includes('should-not-pass'), 'denied run value must not be presented as success')
+})
+
+// --- 0.3.0-rc.1 output blocks, truncation, programFormat wrapping ---
+
+test('collectPtcOutputText: output text blocks join without separators, logs are the fallback', () => {
+  assert.equal(wrapPtcProgram('x'), 'await (async () => {\nx\n})()')
+  assert.equal(isReturnStatementError(new Error('Return statement is not allowed here')), true)
+  assert.equal(isReturnStatementError('SyntaxError: Return statement is not allowed here'), true)
+  assert.equal(isReturnStatementError(new Error('boom')), false)
+  assert.equal(
+    collectPtcOutputText({ output: [{ type: 'text', text: 'hel' }, { type: 'text', text: 'lo' }, { type: 'image' }], logs: ['ignored'] }),
+    'hello',
+  )
+  assert.equal(collectPtcOutputText({ output: [], logs: ['a', 'b'] }), 'a\nb')
+  assert.equal(collectPtcOutputText({ logs: ['only'] }), 'only')
+  assert.equal(collectPtcOutputText({}), '')
+})
+
+test('hasTopLevelReturn: nested/string/comment returns do not count, top-level blocks do', () => {
+
+  assert.equal(hasTopLevelReturn('return 1'), true)
+  assert.equal(hasTopLevelReturn('console.log(1)'), false)
+  assert.equal(hasTopLevelReturn('const f = () => { return 1 }'), false)
+  assert.equal(hasTopLevelReturn('async function f() { return 1 }'), false)
+  assert.equal(hasTopLevelReturn('const o = { m() { return 1 } }'), false)
+  assert.equal(hasTopLevelReturn('if (x) { return 1 }'), true)
+  assert.equal(hasTopLevelReturn('const s = "return"'), false)
+  assert.equal(hasTopLevelReturn('// return\nfoo()'), false)
+  assert.equal(hasTopLevelReturn('obj.return(1)'), false)
+  assert.equal(hasTopLevelReturn('await tools.read({}); return 2'), true)
+  assert.equal(hasTopLevelReturn('const t = `return`'), false)
+})
+
+test('wrapPtcProgram: awaited wrapper evaluates to the resolved value, not a Promise', async () => {
+  // scoped-repl completion semantics: a bare (async () => ...)() evaluates
+  // to a Promise object (rejected by the host as invalid-output); the
+  // awaited wrapper must resolve to the program's return value.
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
+  const evaluateProgram = (program) => new AsyncFunction('return (' + program + ')')()
+  assert.equal(await evaluateProgram(wrapPtcProgram('return 41 + 1')), 42)
+  assert.equal((await evaluateProgram(wrapPtcProgram('return { ok: true }'))).ok, true)
+})
+
+test('executePtcTool: 0.3 output blocks win over logs and keep value', async () => {
+  const runtime = fakeRuntime({
+    run: async () => ({
+      output: [{ type: 'text', text: 'hel' }, { type: 'text', text: 'lo\n' }, { type: 'image' }],
+      logs: ['ignored'],
+      value: 'done',
+    }),
+  })
+  const out = await executePtcTool({ ctx, tools: fakeTools(), ptcRuntime: runtime, isAllowed: () => true }, { agent, code: 'console.log(1)', signal: new AbortController().signal })
+  assert.equal(out.isError, false)
+  assert.equal(out.text, 'hello\n\ndone')
+})
+
+test('executePtcTool: captured output precedes the error and truncation is noted', async () => {
+  const runtime = fakeRuntime({
+    run: async () => ({
+      output: [{ type: 'text', text: 'partial-out ' }],
+      outputTruncated: true,
+      error: { kind: 'exception', message: 'kaboom' },
+    }),
+  })
+  const out = await executePtcTool({ ctx, tools: fakeTools(), ptcRuntime: runtime, isAllowed: () => true }, { agent, code: 'x', signal: new AbortController().signal })
+  assert.equal(out.isError, true)
+  assert.ok(out.text.indexOf('partial-out') >= 0 && out.text.indexOf('partial-out') < out.text.indexOf('PTC_ERROR'), out.text)
+  assert.ok(out.text.includes('PTC_ERROR [exception]: kaboom'), out.text)
+  assert.ok(out.text.includes('Output was truncated.'), out.text)
+})
+
+test('executePtcTool: repl format wraps top-level return, function-body and no-return code pass through', async () => {
+  const scoped = fakeRuntime()
+  scoped.programFormat = 'scoped-repl'
+  await executePtcTool({ ctx, tools: fakeTools(), ptcRuntime: scoped, isAllowed: () => true }, { agent, code: 'console.log(1); return 2', signal: new AbortController().signal })
+  assert.equal(scoped.captured.request.program, 'await (async () => {\nconsole.log(1); return 2\n})()')
+
+  const body = fakeRuntime()
+  body.programFormat = 'function-body'
+  await executePtcTool({ ctx, tools: fakeTools(), ptcRuntime: body, isAllowed: () => true }, { agent, code: 'return 1', signal: new AbortController().signal })
+  assert.equal(body.captured.request.program, 'return 1')
+
+  const script = fakeRuntime()
+  script.programFormat = 'script'
+  await executePtcTool({ ctx, tools: fakeTools(), ptcRuntime: script, isAllowed: () => true }, { agent, code: 'console.log(1)', signal: new AbortController().signal })
+  assert.equal(script.captured.request.program, 'console.log(1)')
+})
+
+test('executePtcTool: Return-statement syntax error retries once wrapped (result and throw forms)', async () => {
+  let calls = 0
+  const programs = []
+  const runtime = {
+    timeout: { defaultMs: 60000, maxMs: 300000 },
+    programFormat: 'function-body',
+    resolve: (req) => ({ ...req, cwd: 'D:/proj', timeoutMs: 60000 }),
+    run: async (spec) => {
+      calls += 1
+      programs.push(spec.program)
+      if (calls === 1) {
+        return { output: [], error: { kind: 'exception', message: 'SyntaxError: Return statement is not allowed here' } }
+      }
+      return { output: [{ type: 'text', text: 'ok' }], value: 'done' }
+    },
+  }
+  const out = await executePtcTool({ ctx, tools: fakeTools(), ptcRuntime: runtime, isAllowed: () => true }, { agent, code: 'return 1', signal: new AbortController().signal })
+  assert.equal(out.isError, false, out.text)
+  assert.equal(calls, 2)
+  assert.equal(programs[0], 'return 1')
+  assert.equal(programs[1], 'await (async () => {\nreturn 1\n})()')
+  assert.equal(out.text, 'ok\ndone')
+
+  let throwCalls = 0
+  const throwing = {
+    timeout: { defaultMs: 60000, maxMs: 300000 },
+    programFormat: 'function-body',
+    resolve: (req) => ({ ...req, cwd: 'D:/proj', timeoutMs: 60000 }),
+    run: async () => {
+      throwCalls += 1
+      if (throwCalls === 1) throw new Error('Return statement is not allowed here')
+      return { logs: ['second'], value: 'done2' }
+    },
+  }
+  const out2 = await executePtcTool({ ctx, tools: fakeTools(), ptcRuntime: throwing, isAllowed: () => true }, { agent, code: 'return 2', signal: new AbortController().signal })
+  assert.equal(out2.isError, false, out2.text)
+  assert.equal(throwCalls, 2)
+  assert.equal(out2.text, 'second\ndone2')
 })

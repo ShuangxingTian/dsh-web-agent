@@ -17,6 +17,7 @@ import type {
   DshAgent,
   DshPtcBindingFunction,
   DshPtcJsonValue,
+  DshPtcRunResult,
   DshPtcRuntimeService,
   DshToolsService,
 } from '../compat/types.js'
@@ -63,6 +64,131 @@ function sanitizeTimeoutMs(requested: number | undefined, runtime: DshPtcRuntime
   const valid = typeof requested === 'number' && Number.isFinite(requested) && requested > 0
   // Zero/invalid never disables the deadline: fall back to the default budget.
   return valid ? Math.min(requested, cap) : Math.min(PTC_DEFAULT_TIMEOUT_MS, cap)
+}
+
+/**
+ * Wrap a program source in an awaited async IIFE so top-level `return` is
+ * legal on repl/script runtimes AND the completion value is the resolved
+ * JSON value: in `scoped-repl` mode a bare `(async () => ...)()`
+ * evaluates to a Promise object, which the host rejects as non-lossless
+ * (`invalid-output`). The leading `await` makes the repl completion the
+ * IIFE's resolved value instead.
+ */
+export function wrapPtcProgram(code: string): string {
+  return ['await (async () => {', code, '})()'].join('\n')
+}
+
+/**
+ * Whether `code` has a `return` outside any nested function body (top-level
+ * blocks included). Strings, comments, template literals and regex literals
+ * are skipped; `obj.return` and object keys are not statements.
+ */
+export function hasTopLevelReturn(code: string): boolean {
+  const stack: boolean[] = []
+  let funcDepth = 0
+  let prevSignificant = ''
+  const braceIsFunction = (index: number): boolean => {
+    const before = code.slice(0, index).replace(/\s+$/, '')
+    if (before.endsWith('=>')) return true
+    if (/(?:^|[^\w$])function\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*\([^()]*\)\s*$/.test(before)) return true
+    const method = before.match(/(?:^|[;{}])\s*(?:async\s+)?(?:get\s+|set\s+)?[A-Za-z_$][\w$]*\s*\([^()]*\)\s*$/)
+    if (!method) return false
+    return !/(?:^|[;{}])\s*(?:if|for|while|switch|catch|with)\b/.test(method[0])
+  }
+  let i = 0
+  while (i < code.length) {
+    const ch = code[i]
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { i += 1; continue }
+    if (ch === '/' && code[i + 1] === '/') {
+      const end = code.indexOf('\n', i + 2)
+      i = end === -1 ? code.length : end
+      continue
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2)
+      i = end === -1 ? code.length : end + 2
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch
+      i += 1
+      while (i < code.length) {
+        if (code[i] === '\\') { i += 2; continue }
+        if (code[i] === quote) { i += 1; break }
+        i += 1
+      }
+      prevSignificant = 'literal'
+      continue
+    }
+    if (ch === '/' && (prevSignificant === '' || '(=,:;{'.includes(prevSignificant) || prevSignificant === 'return' || prevSignificant === 'await')) {
+      i += 1
+      let inClass = false
+      while (i < code.length) {
+        const rc = code[i]
+        if (rc === '\\') { i += 2; continue }
+        if (rc === '[') inClass = true
+        else if (rc === ']') inClass = false
+        else if (rc === '/' && !inClass) { i += 1; break }
+        else if (rc === '\n') break
+        i += 1
+      }
+      prevSignificant = 'literal'
+      continue
+    }
+    if (ch === '{') {
+      const isFunction = braceIsFunction(i)
+      stack.push(isFunction)
+      if (isFunction) funcDepth += 1
+      prevSignificant = '{'
+      i += 1
+      continue
+    }
+    if (ch === '}') {
+      if (stack.pop()) funcDepth -= 1
+      prevSignificant = '}'
+      i += 1
+      continue
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1
+      while (end < code.length && /[\w$]/.test(code[end])) end += 1
+      const word = code.slice(i, end)
+      if (word === 'return' && funcDepth === 0 && prevSignificant !== '.') {
+        let next = end
+        while (next < code.length && /\s/.test(code[next])) next += 1
+        if (code[next] !== ':') return true
+      }
+      prevSignificant = word
+      i = end
+      continue
+    }
+    prevSignificant = ch
+    i += 1
+  }
+  return false
+}
+
+/** True when a runtime failure says a top-level return was rejected (repl/script syntax). */
+export function isReturnStatementError(error: unknown): boolean {
+  const text = error instanceof Error ? error.name + ': ' + error.message : String(error ?? '')
+  return /return statement is not allowed/i.test(text)
+}
+
+/**
+ * Captured-output text projection: 0.3.0-rc.1 `output` text blocks joined
+ * without separators (host PtcOutput contract — fragments retain their own
+ * line breaks), falling back to 0.2.x `logs` lines joined with newlines.
+ */
+export function collectPtcOutputText(result: DshPtcRunResult): string {
+  if (Array.isArray(result.output)) {
+    const text = result.output
+      .filter((block) => block.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text as string)
+      .join('')
+    if (text) return text
+  }
+  if (result.logs && result.logs.length > 0) return result.logs.join('\n')
+  return ''
 }
 
 export async function executePtcTool(
@@ -188,8 +314,12 @@ export async function executePtcTool(
 
   try {
     const policy = deps.ctx !== undefined ? resolveSandboxExecutionPolicy(deps.ctx, agent) : undefined
+    // 0.3.0-rc.1 repl/script runtimes reject top-level `return`: wrap it in
+    // an async IIFE up front whenever the format is not 'function-body'
+    // (undefined counts as a 0.3 runtime that may be repl-based).
+    const preWrapped = runtime.programFormat !== 'function-body' && hasTopLevelReturn(input.code)
     const request = {
-      program: input.code,
+      program: preWrapped ? wrapPtcProgram(input.code) : input.code,
       // One-shot function-body run: deliberately NO stateOwner (never the agent).
       bindings: [{
         global: 'tools',
@@ -210,22 +340,46 @@ export async function executePtcTool(
         : {}),
       signal: input.signal,
     }
-    const spec = await runtime.resolve(request)
-    const result = await runtime.run(spec)
-    const parts: string[] = []
-    if (result.logs && result.logs.length > 0) parts.push(result.logs.join('\n'))
-    if (result.error) {
-      parts.push('PTC_ERROR [' + result.error.kind + ']: ' + result.error.message)
-      return { text: parts.join('\n'), isError: true }
+    const attemptRun = async (program: string): Promise<DshPtcRunResult> => {
+      const spec = await runtime.resolve({ ...request, program })
+      return runtime.run(spec)
     }
-    if (result.sandbox?.denied === true) {
-      parts.push('PTC_SANDBOX_DENIED: 沙箱拒绝了本次程序的文件访问（sandbox.denied=true，mode=' + String(result.sandbox.mode) + '）')
-      return { text: parts.join('\n'), isError: true }
+    const finalize = (result: DshPtcRunResult): { text: string; isError: boolean } => {
+      const parts: string[] = []
+      // Captured output rides before the error, mirroring host ptc.ts
+      // ('code run failed (...): ... Captured output: ...').
+      const outputText = collectPtcOutputText(result)
+      if (outputText) parts.push(outputText)
+      if (result.outputTruncated) parts.push('Output was truncated.')
+      if (result.error) {
+        parts.push('PTC_ERROR [' + result.error.kind + ']: ' + result.error.message)
+        return { text: parts.join('\n'), isError: true }
+      }
+      if (result.sandbox?.denied === true) {
+        parts.push('PTC_SANDBOX_DENIED: 沙箱拒绝了本次程序的文件访问（sandbox.denied=true，mode=' + String(result.sandbox.mode) + '）')
+        return { text: parts.join('\n'), isError: true }
+      }
+      if (result.value !== undefined) {
+        parts.push(typeof result.value === 'string' ? result.value : JSON.stringify(result.value))
+      }
+      return { text: parts.join('\n') || '(no output)', isError: false }
     }
-    if (result.value !== undefined) {
-      parts.push(typeof result.value === 'string' ? result.value : JSON.stringify(result.value))
+    let result: DshPtcRunResult
+    try {
+      result = await attemptRun(request.program)
+    } catch (err) {
+      // Parse-time rejection of a top-level return on a repl/script runtime:
+      // retry once wrapped (nothing executed yet, so no subcall double-runs).
+      if (!preWrapped && isReturnStatementError(err)) {
+        result = await attemptRun(wrapPtcProgram(input.code))
+      } else {
+        throw err
+      }
     }
-    return { text: parts.join('\n') || '(no output)', isError: false }
+    if (!preWrapped && result.error && isReturnStatementError(result.error.message)) {
+      result = await attemptRun(wrapPtcProgram(input.code))
+    }
+    return finalize(result)
   } catch (err) {
     return {
       text: 'PTC_RUN_FAILED: ' + (err instanceof Error ? err.message : String(err)),

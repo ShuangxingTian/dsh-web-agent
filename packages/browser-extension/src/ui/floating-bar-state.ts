@@ -193,6 +193,19 @@ export function connDotTitle(connected: boolean, sessionLabel: string): string {
   return (connected ? '已连接 DSH' : '未连接 DSH') + ' · ' + sessionLabel + ' · 点击重连'
 }
 
+/** Elapsed seconds for the isolated-running indicator: `12s`, or `1m05s` past a minute. */
+export function formatIsolatedElapsed(elapsedMs: number): string {
+  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000))
+  if (totalSeconds < 60) return String(totalSeconds) + 's'
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return String(minutes) + 'm' + String(seconds).padStart(2, '0') + 's'
+}
+
+/** Live status text shown while an isolated delegate subagent is in flight. */
+export function isolatedRunningText(elapsedMs: number): string {
+  return 'isolated 子代理运行中 · ' + formatIsolatedElapsed(elapsedMs)
+}
 /** Caption for the deferred-replies button at a given parked-reply count. */
 export function pendingRepliesButtonText(count: number): string {
   return count === 1 ? '待回填' : count > 1 ? '待回填 (' + count + ')' : '待回填'

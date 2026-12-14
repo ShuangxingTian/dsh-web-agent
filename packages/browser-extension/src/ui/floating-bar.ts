@@ -43,6 +43,7 @@ import {
   computeSiteLabelText,
   connDotTitle,
   formatSessionOptionLabel,
+  isolatedRunningText,
   logsKeyFor,
   nextTheme,
   parseLogs,
@@ -90,6 +91,8 @@ interface FloatingBarHandle {
   setConnected(connected: boolean): void
   /** Show/hide the dynamic red "中断" (interrupt) button while a tool call runs. */
   setExecuting(executing: boolean): void
+  /** Show/hide the live isolated-subagent running indicator with elapsed time. */
+  setIsolatedRunning(running: boolean): void
   /** Current three-tier permission mode. */
   getPermissionMode(): PermissionMode
   /** Current enabled tool-group switches. */
@@ -161,6 +164,7 @@ export function createFloatingBar(
         <button id="pending-replies" class="pending-replies hidden" title="已暂存工具结果以免打断输入；发送或清空输入框后点击回填">待回填</button>
         <button id="toggle-auto" class="perm-ask" title="权限模式：请求权限（点击切换）">请求权限</button>
         <button id="handoff" title="生成本会话的接力上下文，供新会话继续">跨会话接力</button>
+        <span id="running-indicator" class="running-indicator hidden" role="status"></span>
         <button id="interrupt" class="danger hidden" title="中止当前正在执行的工具调用">中断</button>
         <button id="theme" class="icon-btn" title="当前暗色 · 点击切换亮色">☾</button>
         <button id="expand" class="expand">▴<span id="badge" class="badge hidden">0</span></button>
@@ -209,6 +213,7 @@ export function createFloatingBar(
   const pendingRepliesBtn = q<HTMLButtonElement>('pending-replies')
   const handoffBtn = q<HTMLButtonElement>('handoff')
   const interruptBtn = q<HTMLButtonElement>('interrupt')
+  const runningIndicator = q<HTMLSpanElement>('running-indicator')
   const themeBtn = q<HTMLButtonElement>('theme')
   const expandBtn = q<HTMLButtonElement>('expand')
   const badge = q<HTMLSpanElement>('badge')
@@ -597,6 +602,33 @@ export function createFloatingBar(
     interruptBtn.classList.toggle('hidden', !executing)
   }
 
+  // Live indicator for in-flight isolated delegates: visible in the pill
+  // (not only the drawer) with elapsed seconds ticking every second, so a
+  // long isolated run on a fresh session never looks like it did not fire.
+  let isolatedTimer: ReturnType<typeof setInterval> | null = null
+  let isolatedStartedAt = 0
+  const renderIsolatedRunning = (): void => {
+    const text = isolatedRunningText(Date.now() - isolatedStartedAt)
+    runningIndicator.textContent = text
+    drawerStatus.textContent = text
+  }
+  const setIsolatedRunning = (running: boolean): void => {
+    if (running) {
+      if (isolatedTimer !== null) return
+      isolatedStartedAt = Date.now()
+      runningIndicator.classList.remove('hidden')
+      renderIsolatedRunning()
+      isolatedTimer = setInterval(renderIsolatedRunning, 1000)
+      return
+    }
+    if (isolatedTimer !== null) {
+      clearInterval(isolatedTimer)
+      isolatedTimer = null
+    }
+    runningIndicator.classList.add('hidden')
+    runningIndicator.textContent = ''
+  }
+
   const setPendingReplyCount = (count: number): void => {
     pendingRepliesBtn.textContent = pendingRepliesButtonText(count)
     pendingRepliesBtn.classList.toggle('hidden', count === 0)
@@ -775,6 +807,7 @@ export function createFloatingBar(
   const destroy = (): void => {
     window.removeEventListener('resize', onWindowResize)
     stopPulse()
+    if (isolatedTimer !== null) { clearInterval(isolatedTimer); isolatedTimer = null }
     host.remove()
     if (activeFloatingBarDestroy === destroy) activeFloatingBarDestroy = null
   }
@@ -785,6 +818,7 @@ export function createFloatingBar(
     appendLog,
     setConnected,
     setExecuting,
+    setIsolatedRunning,
     setPendingReplyCount,
     getPermissionMode: () => permissionMode,
     getEnabledGroups: () => ({ ...groups }),

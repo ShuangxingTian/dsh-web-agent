@@ -366,6 +366,40 @@ test('connectPromise identity survives a superseded attempt settling', async () 
   client.close()
 })
 
+test('tools.call timeout sends best-effort tools.abort for the timed-out callId (420s background layer)', async () => {
+  const { client, timers } = makeClient()
+  const { ws } = await connectOk(client)
+  const p = client.request('tools.call', { callId: 'c-420', targetSessionId: 'sess-9' }, {
+    timeoutMs: 420000,
+    abortOnTimeout: { method: 'tools.abort', params: { callId: 'c-420', targetSessionId: 'sess-9' } },
+  })
+  assert.ok(ws.sentWith('tools.call'), 'tools.call sent')
+  timers.fireNextTimeout()
+  await assert.rejects(p, (err) => err instanceof WsRpcError && err.code === 'TIMEOUT')
+  const abort = ws.sentWith('tools.abort')
+  assert.ok(abort, 'tools.abort frame sent immediately on timeout')
+  assert.equal(abort.kind, 'req')
+  assert.deepEqual(abort.params, { callId: 'c-420', targetSessionId: 'sess-9' })
+  client.close()
+})
+
+test('request timeout without abortOnTimeout sends no tools.abort frame', async () => {
+  const { client, timers } = makeClient()
+  const { ws } = await connectOk(client)
+  const p = client.request('tools.call', { callId: 'c-plain' }, { timeoutMs: 5000 })
+  timers.fireNextTimeout()
+  await assert.rejects(p, (err) => err instanceof WsRpcError && err.code === 'TIMEOUT')
+  assert.equal(ws.sentWith('tools.abort'), undefined, 'no abort frame without opt-in')
+  client.close()
+})
+
+test('built background bundle wires the 420s tools.call timeout to tools.abort', () => {
+  const bg = readFileSync(new URL('../dist/background/index.js', import.meta.url), 'utf8')
+  assert.ok(bg.includes('420000') || bg.includes('420_000'), '420s background timeout present')
+  assert.ok(bg.includes('abortOnTimeout'), 'timeout abort wired in background layer')
+  assert.ok(bg.includes('tools.abort'), 'tools.abort method wired')
+  assert.ok(bg.includes('callId'), 'abort carries the timed-out callId')
+})
 test('built SW bundle has no bare protocol specifier (Chromium cannot resolve it)', () => {
   const sw = readFileSync(new URL('../dist/background/ws-client.js', import.meta.url), 'utf8')
   assert.ok(!sw.includes("from '@dsh-web-agent/protocol'"), 'bare specifier must be vendored away')

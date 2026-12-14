@@ -205,7 +205,11 @@ export class WsClient {
   request<TResult = unknown, TParams = unknown>(
     method: string,
     params?: TParams,
-    options?: { readonly timeoutMs?: number },
+    options?: {
+      readonly timeoutMs?: number
+      /** Best-effort frame sent immediately when this request times out. */
+      readonly abortOnTimeout?: { readonly method: string; readonly params: unknown }
+    },
   ): Promise<TResult> {
     if (!this.socket || this.socket.readyState !== WS_OPEN) {
       return Promise.reject(new Error('WebSocket not connected to DSH gateway'))
@@ -218,6 +222,17 @@ export class WsClient {
         timeoutMs > 0
           ? this.setTimeoutFn(() => {
               this.pending.delete(id)
+              // Dispose the underlying run instead of orphaning it: e.g. a
+              // tools.call that hits the 420s background timeout must abort
+              // gateway-side (tools.abort) so the plugin cancels the tool.
+              if (options?.abortOnTimeout) {
+                this.sendFrame({
+                  kind: 'req',
+                  id: 'bg-' + String(++this.rpcSeq),
+                  method: options.abortOnTimeout.method,
+                  params: options.abortOnTimeout.params,
+                })
+              }
               reject(new WsRpcError('TIMEOUT', 'Request timeout: ' + method))
             }, timeoutMs)
           : undefined

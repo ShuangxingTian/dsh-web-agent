@@ -252,7 +252,8 @@ for (const c of READONLY_PARK_CASES) {
 const ASK_PARK_CASES = [
   { label: 'direct read', call: { name: 'read', purpose: 'read it', arguments: { path: 'a.txt' } } },
   { label: 'read-only dsh_ptc tools.read script', call: { name: 'dsh_ptc', purpose: 'read through ptc', arguments: { code: 'await tools.read({path:"a.txt"})' } } },
-  { label: 'no-argument dsh_delegate_status', call: { name: 'dsh_delegate_status', purpose: 'check main session', arguments: {} } },
+  // dsh_delegate_status is a control-plane call: it routes via the bypass
+  // even when idle (never parks for approval, never takes the batch lock).
   { label: 'direct write', call: { name: 'write', purpose: 'write it', arguments: { path: 'a.txt', content: 'x' } } },
 ]
 

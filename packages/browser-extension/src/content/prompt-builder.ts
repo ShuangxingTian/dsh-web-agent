@@ -178,7 +178,7 @@ export function buildToolsSystemPrompt(
   lines.push('{"dsh_action":"call","name":"tool_name","purpose":"简短原因","arguments":{}}')
   lines.push('- 一轮可包含一个或多个调用块；不要臆造未列出的工具。')
   if (!hasNative && hasPtc) {
-    lines.push('- PTC 模式：原生工具不在顶层暴露；多步确定性批处理用 dsh_ptc 在 DSH 内一次完成（0 DSH token、零污染历史），不要直接调用 read / write / edit / terminal_*。')
+    lines.push('- PTC 模式：原生工具不在顶层暴露；多步确定性批处理用 dsh_ptc 编写程序、经 tools.* 在 DSH 内一次完成（console.log 输出进展、return 返回值即结果；0 DSH token、零污染历史），不要在顶层直接调用 read / write / edit / terminal_*。')
   } else if (!hasNative && hasDelegate) {
     lines.push('- 当前仅注入桥内置工具（PTC 模式或原生工具分组关闭）：本地文件 / 终端 / LSP / MCP 等任务统一通过 dsh_delegate 委派给 DSH 执行，不要直接调用 read / write / edit / terminal_*。')
   } else if (!hasNative) {
@@ -191,11 +191,11 @@ export function buildToolsSystemPrompt(
     lines.push('- 单步操作可直接调用下方列出的原生工具（如 read / write / edit / glob / grep、terminal_* 等）。')
   }
   if (hasPtc) {
-    lines.push('- 多步确定性批处理 → dsh_ptc（PTC 模式，0 DSH token、零污染历史）：按下方 tools.* 签名编写程序，在 DSH 内一次执行多步确定性调用。')
+    lines.push('- 多步确定性批处理 → dsh_ptc（PTC 模式，0 DSH token、零污染历史）：按下方 tools.* 签名在 DSH 内编写一段程序，用 console.log 输出进展、以 return 返回值作为结果，内部经 tools.* 一次完成多步确定性调用（不要在顶层直调原生工具）。')
   }
   if (hasDelegate) {
-    lines.push('- 多步 / 复杂 / 长耗时任务用 dsh_delegate(mode: "session")（默认首选）：需要推理或连续开发且复用主会话仓库上下文时走它。')
-    lines.push('- 多路并发或独立支线 → dsh_delegate(mode: "isolated")：并行、独立或防污染任务专用。')
+    lines.push('- 多步 / 复杂 / 长耗时任务用 dsh_delegate(mode: "session")（默认首选）：需要推理或连续开发且复用主会话仓库上下文时走它。单轨主任务（包括首次仓库审查 / 分析）必须默认用 mode: "session"，不要用 isolated。')
+    lines.push('- 仅当主会话正忙、需要并行支线，或明确防污染的独立任务时，才用 dsh_delegate(mode: "isolated")：并行、独立或防污染任务专用。')
   }
   if (hasNative && hasDelegate) {
     lines.push('- 若某工具分组被禁用或调用被权限拦截，也可改走 dsh_delegate。')
@@ -241,8 +241,9 @@ export function buildToolsSystemPrompt(
   const capabilityNotes: string[] = []
   if (hasDelegate) {
     capabilityNotes.push('- dsh_delegate：委派任务给 DSH 主模型执行。')
-    capabilityNotes.push('  · mode: "isolated"：派生一次性干净子代理（零污染主会话、支持多路并发 async: true）；同轮多个 isolated 块真并行执行并按原序汇总（session 为串行）；若返回 ISOLATED_UNAVAILABLE 则改用 mode: "session"。')
-    capabilityNotes.push('  · mode: "session"（默认）：共享绑定会话上下文、串行执行；会话正忙会立即返回 SESSION_BUSY:（请等待、先取消，或改用 mode: "isolated"）。')
+    capabilityNotes.push('  · mode: "isolated"：仅当主会话正忙、并行支线或明确防污染的独立任务时才用；派生一次性干净子代理（零污染主会话、支持多路并发 async: true）；同轮多个 isolated 块真并行执行并按原序汇总（session 为串行）；若返回 ISOLATED_UNAVAILABLE 则改用 mode: "session"。')
+    capabilityNotes.push('  · resume_job_id：isolated 任务失败或完成后，可传 resume_job_id 恢复/续接该 job，沿用其隔离上下文继续未完工作。')
+    capabilityNotes.push('  · mode: "session"（默认）：单轨主任务（包括首次仓库审查 / 分析）必须默认用它；共享绑定会话上下文、串行执行；会话正忙会立即返回 SESSION_BUSY:（请等待、先取消，或改用 mode: "isolated"）。')
     capabilityNotes.push('  · on_busy（仅 session 且会话正忙时）：默认 "reject" 返回 SESSION_BUSY；"steer" 直接插话到当前运行轮次纠偏；"queue" 排入下一轮自动接续（二者立即返回结构化结果，无独立 jobId）。')
     capabilityNotes.push('  · context：传 2–5 行增量简报（两次委派之间新增的决策、观察或文件改动），避免信息断层。')
     if (hasDelegateStatus) {

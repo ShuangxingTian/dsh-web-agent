@@ -7,7 +7,9 @@ import {
   computeSessionLabel,
   computeSiteLabelText,
   connDotTitle,
+  formatIsolatedElapsed,
   formatSessionOptionLabel,
+  isolatedRunningText,
   logsKeyFor,
   nextTheme,
   parseLogs,
@@ -213,4 +215,13 @@ test('floating bar styles: color-scheme per theme + session menu width/ellipsis 
   assert.ok(FLOATING_BAR_STYLES.includes('max-height: 220px'), 'menu scroll cap present')
   assert.ok(FLOATING_BAR_STYLES.includes('overflow-y: auto'), 'menu scrolls internally')
   assert.ok(!FLOATING_BAR_STYLES.includes('#session-select'), 'native select styles removed')
+})
+
+test('isolatedRunningText formats live elapsed time (fresh session, sessionLastTurn===0 safe)', () => {
+  assert.equal(isolatedRunningText(0), 'isolated 子代理运行中 · 0s')
+  assert.equal(isolatedRunningText(12_400), 'isolated 子代理运行中 · 12s')
+  assert.equal(formatIsolatedElapsed(59_999), '59s')
+  assert.equal(formatIsolatedElapsed(65_000), '1m05s')
+  assert.equal(formatIsolatedElapsed(-5), '0s')
+  assert.ok(FLOATING_BAR_STYLES.includes('.running-indicator'), 'running indicator styled in pill')
 })

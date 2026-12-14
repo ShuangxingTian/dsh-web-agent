@@ -115,6 +115,7 @@ button.perm-full { background: #1d6f42; border-color: #2ea043; color: #fff; }
 .group-pill { font-size: 10px; padding: 2px 7px; opacity: 0.5; white-space: nowrap; flex: 0 0 auto; }
 .group-pill.on { opacity: 1; background: #1d6f42; border-color: #2ea043; color: #fff; }
 .pending-replies { background: rgba(210,153,34,0.20); border-color: #d29922; color: var(--fg); font-weight: 600; }
+.running-indicator { color: var(--pending-title); font-weight: 600; white-space: nowrap; }
 button.danger { background: #da3633; border-color: #f85149; color: #fff; font-weight: 600; }
 button.danger:hover { background: #b62324; }
 .icon-btn { padding: 4px 7px; }

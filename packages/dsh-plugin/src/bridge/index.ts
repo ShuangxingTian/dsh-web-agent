@@ -160,6 +160,7 @@ export function registerToolBridge(
     subagents: options.subagents,
     getSubagents: options.getSubagents,
     isolatedProviderExclude: options.isolatedProviderExclude,
+    ctx: options.hostContext,
   })
   const spill = new SpillWriter(
     options.maxResultChars ?? DEFAULT_MAX_RESULT_CHARS,
@@ -353,6 +354,7 @@ export function registerToolBridge(
               waitMs,
               controller.signal,
               delegateManager.runningSessionJob(sessionIdOf(agent)),
+              delegateManager.runningIsolatedJobs(sessionIdOf(agent)),
             )
             const update = await collector.computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
             return await spill.finalize(params.callId, JSON.stringify(snapshot), false, update)
@@ -420,17 +422,42 @@ export function registerToolBridge(
               false,
             )
           }
-          if (delegateMode === 'session') {
-            const entry = activeCalls.get(params.callId)
-            if (entry) entry.cancelDelegate = () => abortSessionAgent(agent)
-          }
-          const delegated = await executeMainAgentDelegation(
+          const execPromise = executeMainAgentDelegation(
             agent,
             options.subagents ?? options.getSubagents?.(),
             params.args,
             controller.signal,
-            { isolatedProviderExclude: options.isolatedProviderExclude },
+            {
+              isolatedProviderExclude: options.isolatedProviderExclude,
+              ctx: options.hostContext,
+              resumableRegistry: delegateManager.resumableRegistry,
+            },
           )
+          if (delegateMode === 'session') {
+            const entry = activeCalls.get(params.callId)
+            if (entry) entry.cancelDelegate = () => abortSessionAgent(agent)
+          } else {
+            // Sync isolated abort must converge on the real cancel+dispose
+            // path (child cancel + bounded run.dispose inside the isolated
+            // execution), not a bare controller.abort(): await settlement
+            // (bounded) so tools.abort never fakes success.
+            const entry = activeCalls.get(params.callId)
+            if (entry) {
+              entry.cancelDelegate = async () => {
+                controller.abort(new Error('Aborted by browser extension'))
+                let timer: ReturnType<typeof setTimeout> | undefined
+                const settled = await Promise.race([
+                  execPromise.then(() => true, () => true),
+                  new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 6000) }),
+                ])
+                if (timer) clearTimeout(timer)
+                return settled
+                  ? { ok: true }
+                  : { ok: false, message: 'CANCEL_TIMEOUT: isolated delegate still running after abort' }
+              }
+            }
+          }
+          const delegated = await execPromise
           const update = await collector.computeContextUpdate(snapshotKey(clientId, params.tabId), agent).catch(() => undefined)
           return await spill.finalize(params.callId, delegated.text, delegated.isError, update)
         }

@@ -54,6 +54,8 @@ interface ToolRunnerUi {
   setPendingReplyCount(count: number): void
   showPendingApproval(items: readonly { readonly name: string; readonly purpose?: string }[]): void
   hidePendingApproval(): void
+  /** Show/hide the live isolated-subagent running indicator (optional for test fakes). */
+  setIsolatedRunning?(running: boolean): void
 }
 
 interface ToolRunnerDeps {
@@ -171,10 +173,24 @@ export function isParallelSafeCall(call: ParsedWebToolCall): boolean {
   return false
 }
 
+/** True for an isolated-mode delegate call (drives the live running indicator). */
+export function isIsolatedDelegateCall(call: ParsedWebToolCall): boolean {
+  return (
+    call.name === 'dsh_delegate' &&
+    (call.arguments as { mode?: unknown } | undefined)?.mode === 'isolated'
+  )
+}
+
 export class ToolRunner {
   private readonly activeCallIds = new Set<string>()
   private readonly interruptResolvers = new Map<string, () => void>()
-  private abortRequested = false
+  /** Monotonic batch generation; abort state is scoped to one generation. */
+  private batchSeq = 0
+  private currentBatchGeneration: number | null = null
+  private abortedGeneration = -1
+  private isolatedInFlight = 0
+  /** Normal remainders of mixed control+normal messages arriving while busy/page-held, queued before the control reply can trigger a new AI turn that replaces the latest message. (Idle mixed messages never split, so they never land here.) */
+  private readonly queuedRemainders: ParsedWebToolCall[][] = []
   private running = false
   private pendingCalls: ParsedWebToolCall[] | null = null
   private lastObservedKey = ''
@@ -225,27 +241,40 @@ export class ToolRunner {
     params: Parameters<ToolRunnerRpc['callTool']>[0],
   ): Promise<ToolsCallResponse> {
     const timeoutMs = this.deps.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS
+    const timeoutToken = { kind: 'timeout' } as const
+    const interruptToken = { kind: 'interrupt' } as const
     let timer: ReturnType<typeof setTimeout> | undefined
     let resolveInterrupt: () => void = () => undefined
-    const interruptPromise = new Promise<undefined>((resolve) => {
-      resolveInterrupt = () => resolve(undefined)
+    const interruptPromise = new Promise<typeof interruptToken>((resolve) => {
+      resolveInterrupt = () => resolve(interruptToken)
     })
     this.interruptResolvers.set(params.callId, resolveInterrupt)
     try {
       const raced = await Promise.race([
         this.rpc.callTool(params),
         interruptPromise,
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), timeoutMs)
+        new Promise<typeof timeoutToken>((resolve) => {
+          timer = setTimeout(() => resolve(timeoutToken), timeoutMs)
         }),
       ])
-      if (raced !== undefined) return raced
-      return {
-        ok: false,
-        error: this.abortRequested
-          ? 'INTERRUPTED: tool call interrupted by user'
-          : `TOOL_CALL_TIMEOUT: exceeded ${timeoutMs}ms`,
+      if (raced === timeoutToken) {
+        // Timeout must dispose the underlying run, not orphan it: best-effort abort.
+        try {
+          void this.rpc
+            .abortTool({
+              callId: params.callId,
+              ...(params.targetSessionId ? { targetSessionId: params.targetSessionId } : {}),
+            })
+            .catch(() => undefined)
+        } catch {
+          // best-effort only
+        }
+        return { ok: false, error: `TOOL_CALL_TIMEOUT: exceeded ${timeoutMs}ms` }
       }
+      if (raced === interruptToken) {
+        return { ok: false, error: 'INTERRUPTED: tool call interrupted by user' }
+      }
+      return raced as unknown as ToolsCallResponse
     } finally {
       if (timer) clearTimeout(timer)
       if (this.interruptResolvers.get(params.callId) === resolveInterrupt) this.interruptResolvers.delete(params.callId)
@@ -268,7 +297,7 @@ export class ToolRunner {
 
   /** True while a call batch is executing or waiting for approval. */
   get busy(): boolean {
-    return this.running || this.pendingCalls !== null
+    return this.running || this.pendingCalls !== null || this.queuedRemainders.length > 0
   }
 
   /**
@@ -312,10 +341,12 @@ export class ToolRunner {
   }
 
   /**
-   * Control-plane bypass: fresh control calls (cancel / busy steer / queue /
-   * status poll) that arrive while a batch is running (tool-batch lock held
-   * by a long in-flight call) are dispatched straight to the gateway without
-   * the lock. Every bypass result is formatted as a dsh_action result and
+   * Control-plane bypass: pure control-only calls (cancel / busy steer /
+   * queue / status poll) at any time, plus the control part of mixed
+   * messages arriving while a batch is running or the page is held, are
+   * dispatched straight to the gateway without the lock. (Idle mixed
+   * messages never reach here — pollOnce runs them as one normal batch.)
+   * Every bypass result is formatted as a dsh_action result and
    * delivered back (or parked while typing / during a web turn) — never
    * fire-and-forget. A cancel additionally aborts the blocking in-flight
    * calls once its own result has landed.
@@ -323,13 +354,14 @@ export class ToolRunner {
   private async tryControlBypass(key: string, calls: readonly ParsedWebToolCall[]): Promise<void> {
     const control = calls.filter(isControlPlaneCall)
     if (control.length === 0) return
-    if (control.length === calls.length) {
-      this.markProcessed(key)
-    } else if (!this.bypassedControlKeys.has(key)) {
-      this.markBounded(this.bypassedControlKeys, key)
-    } else {
-      return
-    }
+    if (this.bypassedControlKeys.has(key) || this.processedKeys.has(key)) return
+    const normal = calls.filter((c) => !isControlPlaneCall(c))
+    // Claim the message and queue any normal remainder BEFORE dispatching or
+    // delivering the control reply: that reply triggers a new AI turn, after
+    // which this message is no longer the latest and could never be re-detected.
+    this.markBounded(this.bypassedControlKeys, key)
+    this.markProcessed(key)
+    if (normal.length > 0) this.queuedRemainders.push([...normal])
     const results: ToolCallResult[] = []
     let sawCancel = false
     for (const call of control) {
@@ -343,15 +375,48 @@ export class ToolRunner {
       this.pendingReplies.push({ formattedText: reply, attachments: [], originPathname: pathname })
       this.ui.setPendingReplyCount(this.pendingReplies.length)
       this.ui.appendLog('输入框非空，已暂存控制面回执（点「待回填」发送）', 'warn')
+      this.drainQueuedRemainder()
       return
     }
     await this.deliverReply(reply, [], pathname).catch(() => undefined)
+    this.drainQueuedRemainder()
+  }
+
+  /**
+   * Run the next queued normal remainder (from a mixed control+normal
+   * message) once the runner is free. Approval gating matches pollOnce.
+   * Safe to call on every poll tick and at every batch/bypass completion:
+   * it is a no-op while running, awaiting approval, or the page is held.
+   */
+  private drainQueuedRemainder(): void {
+    const next = this.queuedRemainders[0]
+    if (!next || next.length === 0) {
+      if (next) this.queuedRemainders.shift()
+      return
+    }
+    if (this.running || this.pendingCalls !== null) return
+    const pageHeld = this.deps.pageLock
+      ? this.deps.pageLock.owner() !== null
+      : this.deps.isTurnActive?.()
+    if (pageHeld) return
+    this.queuedRemainders.shift()
+    const mode = this.ui.getPermissionMode()
+    const allAuto = next.every((c) => shouldAutoApprove(mode, c.name, c.arguments))
+    if (allAuto) {
+      void this.executeCalls(next)
+    } else {
+      this.pendingCalls = next
+      this.ui.showPendingApproval(next.map((c) => ({ name: c.name, purpose: c.purpose })))
+      this.ui.setStatus(`等待确认（${next.length} 个工具）`, 'warn')
+    }
   }
 
   private async dispatchControlBypass(call: ParsedWebToolCall): Promise<ToolCallResult> {
     const callId = `web-${this.now()}-control-${++this.callSeq}`
     const targetSessionId = this.deps.getTargetSessionId()
     this.ui.appendLog(`⏭ 控制面旁路直发 ${call.name}`, 'warn')
+    this.activeCallIds.add(callId)
+    this.ui.setExecuting(true)
     let res: ToolsCallResponse
     try {
       res = await this.callToolWithGuard({
@@ -363,15 +428,25 @@ export class ToolRunner {
       })
     } catch (err) {
       res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+    } finally {
+      this.activeCallIds.delete(callId)
+      if (this.activeCallIds.size === 0 && !this.running) this.ui.setExecuting(false)
     }
     if (res.ok) return res.result
     if (res.error?.includes('WebSocket not connected')) this.ui.setConnected(false)
     return { callId, content: res.error ?? 'Bridge call failed', isError: true }
   }
 
-  /** Abort every in-flight guarded call (resolve guards + bridge aborts). */
+  /**
+   * Abort every in-flight guarded call (resolve guards + bridge aborts).
+   * Scoped to the currently running batch generation only: invoking this
+   * while idle or awaiting approval (no active batch) records nothing, so
+   * it can never poison/abort a subsequent batch.
+   */
   private abortInFlightCalls(): void {
-    this.abortRequested = true
+    if (this.currentBatchGeneration !== null) {
+      this.abortedGeneration = this.currentBatchGeneration
+    }
     for (const resolve of this.interruptResolvers.values()) resolve()
     const targetSessionId = this.deps.getTargetSessionId()
     for (const callId of this.activeCallIds) {
@@ -383,26 +458,37 @@ export class ToolRunner {
 
   /** One watcher tick: detect a completed assistant message with tool calls. */
   pollOnce(): void {
+    // Stranded remainders drain independent of the latest message: the
+    // control reply may already have triggered a new AI turn.
+    this.drainQueuedRemainder()
     const pageHeld = this.deps.pageLock
       ? this.deps.pageLock.owner() !== null
       : this.deps.isTurnActive?.()
     const detected = this.detectStableCalls()
     if (!detected) return
-    const { key } = detected
-    let { calls } = detected
-    if (this.running || this.pendingCalls !== null || pageHeld) {
-      void this.tryControlBypass(key, calls)
-      return
-    }
-    if (this.bypassedControlKeys.has(key)) {
-      // Control calls in this message already went through the bypass; run the rest.
-      this.bypassedControlKeys.delete(key)
-      calls = calls.filter((c) => !isControlPlaneCall(c))
-      if (calls.length === 0) {
-        this.markProcessed(key)
+    const { key, calls } = detected
+    if (calls.some(isControlPlaneCall)) {
+      const hasNormal = calls.some((c) => !isControlPlaneCall(c))
+      // Pure control-only messages ALWAYS take the bypass (idle or busy),
+      // so a long dsh_delegate_status(wait_ms) never acquires or blocks
+      // the normal tool-batch lock.
+      //
+      // Mixed control + normal messages take the bypass ONLY while busy
+      // or page-held (urgent cancel/status/steer must not wait behind a
+      // running batch; the normal remainder is queued). While IDLE a
+      // mixed message must NOT be split: submitting an early
+      // control-only reply would trigger a new AI turn that replaces
+      // this message as latest and strands/delays the normal blocks
+      // (observed live: dsh_ptc flushed minutes later into an
+      // unrelated turn). Idle mixed messages fall through to the
+      // normal batch path below so every block executes together in
+      // this turn and returns in ONE combined, order-preserving reply.
+      if (!hasNormal || this.busy || pageHeld) {
+        void this.tryControlBypass(key, calls)
         return
       }
     }
+    if (this.running || this.pendingCalls !== null || pageHeld) return
     this.markProcessed(key)
 
     const mode = this.ui.getPermissionMode()
@@ -530,6 +616,9 @@ export class ToolRunner {
       return
     }
     this.running = true
+    const batchGeneration = ++this.batchSeq
+    this.currentBatchGeneration = batchGeneration
+    const isAborted = (): boolean => this.abortedGeneration === batchGeneration
     const originPathname = this.deps.getPathname()
     const targetSessionId = this.deps.getTargetSessionId()
     this.ui.hidePendingApproval()
@@ -553,7 +642,13 @@ export class ToolRunner {
           return
         }
         this.activeCallIds.add(callId)
+        const isolated = isIsolatedDelegateCall(call)
+        if (isolated) {
+          this.isolatedInFlight += 1
+          if (this.isolatedInFlight === 1) this.ui.setIsolatedRunning?.(true)
+        }
         this.ui.setStatus(`${call.name}：${summarizeCall(call)}`, 'busy')
+        if (isolated) this.ui.setStatus('isolated 子代理运行中 · 0s', 'busy', false)
         this.ui.setExecuting(true)
         let res: ToolsCallResponse
         try {
@@ -569,6 +664,10 @@ export class ToolRunner {
           res = { ok: false, error: err instanceof Error ? err.message : String(err) }
         }
         this.activeCallIds.delete(callId)
+        if (isolated) {
+          this.isolatedInFlight = Math.max(0, this.isolatedInFlight - 1)
+          if (this.isolatedInFlight === 0) this.ui.setIsolatedRunning?.(false)
+        }
         if (this.activeCallIds.size === 0) this.ui.setExecuting(false)
         const elapsed = formatElapsed(this.now() - startedAt)
         const result: ToolCallResult | undefined = res.ok ? res.result : undefined
@@ -591,7 +690,7 @@ export class ToolRunner {
           attachmentsByIndex[index] = [...callAttachments]
         }
         completed += 1
-        if (this.abortRequested) {
+        if (isAborted()) {
           this.ui.appendLog(`已中断 ${call.name}（${elapsed}）`, 'warn')
           aborted = true
           return
@@ -608,7 +707,7 @@ export class ToolRunner {
       // stateful calls stay serial barriers. Results keep original order.
       let cursor = 0
       while (cursor < calls.length) {
-        if (this.abortRequested) { aborted = true; break }
+        if (isAborted()) { aborted = true; break }
         if (isParallelSafeCall(calls[cursor])) {
           const segment: number[] = []
           while (cursor < calls.length && isParallelSafeCall(calls[cursor])) segment.push(cursor++)
@@ -666,11 +765,15 @@ export class ToolRunner {
     } finally {
       this.running = false
       this.pendingCalls = null
-      this.abortRequested = false
-      this.activeCallIds.clear()
-      this.ui.setExecuting(false)
+      if (this.currentBatchGeneration === batchGeneration) this.currentBatchGeneration = null
+      if (this.isolatedInFlight > 0) {
+        this.isolatedInFlight = 0
+        this.ui.setIsolatedRunning?.(false)
+      }
+      if (this.activeCallIds.size === 0) this.ui.setExecuting(false)
       if (generation !== null) this.deps.pageLock?.release(generation)
       this.deps.reportState(this.adapter.isLoggedIn() ? 'idle' : 'logged_out')
+      this.drainQueuedRemainder()
     }
   }
 }

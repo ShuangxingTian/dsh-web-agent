@@ -1348,6 +1348,57 @@ test('bridge dispose triggers cancelDelegate for in-flight sync delegate', async
   }
 })
 
+test('tools.abort on a sync isolated delegate cancels the live child and disposes its run', async () => {
+  const cancelCalls = []
+  let disposed = false
+  const parent = {
+    id: 'agent-1',
+    status: 'idle',
+    session: { id: 'agent-1', header: { cwd: 'D:/proj' } },
+  }
+  const child = {
+    id: 'child-1',
+    status: 'running',
+    session: { id: 'child-1', seq: 0, header: { cwd: 'D:/proj', origin: 'subagent' } },
+    cancel(cause, opts) {
+      cancelCalls.push([cause, opts])
+      child.status = 'idle'
+    },
+  }
+  const tools = makeMockTools([{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }])
+  const harness = createHarness({ allowTools: ['dsh_delegate'] }, tools, {
+    agent: parent,
+    agents: [parent, child],
+    subagentRunner: {
+      getProvider: (name) => ({ name, inheritsParentContext: false }),
+      startActivation: async () => ({
+        childId: 'child-1',
+        name: 'child-1',
+        result: new Promise(() => {}),
+        dispose: async () => { disposed = true },
+      }),
+    },
+  })
+  const { host, port, token } = await harness.service.gateway.start()
+  try {
+    const ext = await connectMockExtension('ws://' + host + ':' + port, token, { clientId: 'client-sync-iso' })
+    await ext.sendReq('tab.register', { tab: tabInfo(42) })
+    const pending = ext.sendReq('tools.call', { callId: 'sync-iso-1', name: 'dsh_delegate', args: { task: 'long isolated task', mode: 'isolated' }, siteId: 'gemini', tabId: 42 })
+    pending.catch(() => undefined)
+    await sleep(200)
+    const abortRes = await ext.sendReq('tools.abort', { callId: 'sync-iso-1', siteId: 'gemini', tabId: 42 })
+    assert.equal(abortRes.aborted, true)
+    const settled = await pending
+    assert.equal(settled.isError, true, 'aborted sync isolated call settles as error: ' + settled.content)
+    assert.ok(cancelCalls.length >= 1, 'real child cancel invoked via tools.abort')
+    assert.deepEqual(cancelCalls[0], [{ kind: 'abort' }, { keepInbox: false }])
+    assert.equal(disposed, true, 'child run disposed after sync abort')
+    ext.close()
+  } finally {
+    await harness.cleanup()
+  }
+})
+
 // ---------------------------------------------------------------------------
 // PTC mode: dsh_ptc transport, ptcCallableTools, live session status
 // ---------------------------------------------------------------------------

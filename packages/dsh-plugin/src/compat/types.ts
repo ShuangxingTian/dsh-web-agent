@@ -67,7 +67,7 @@ export interface DshAgent {
   /** rc.5 AgentOptions augmentation stamped by dsh-subagent (child depth). */
   readonly options?: { readonly subagentDepth?: number }
   readonly ctx?: {
-    on?(event: string, listener: (...args: unknown[]) => void): () => void
+    on?(event: string, listener: (...args: unknown[]) => void, options?: { global?: boolean }): () => void
   }
   followup?(message: DshUserMessage): void
   /** rc.5: inject into the currently running turn (next-step). */
@@ -94,6 +94,12 @@ export interface DshSubagentTreeWaiter {
 export interface DshSubagentRunnerRun {
   readonly id: string
   readonly localAgent?: DshAgent
+  /** Durable child session id (0.3.0-rc.1 activations; preserved for lookup/resume). */
+  readonly childId?: string
+  /** Model-facing child name (slash-separated path from the root), when known. */
+  readonly name?: string
+  /** Accepted initial inbox message id (local continuable children), when known. */
+  readonly messageId?: string
   readonly result: Promise<{
     readonly output: readonly DshContentBlock[]
     readonly structured?: unknown
@@ -159,6 +165,18 @@ export interface DshSubagentRunner extends DshSubagentTreeWaiter {
   start?(name: string, request: DshSubagentRunStartRequest): Promise<DshSubagentRunnerRun>
   /** Installed 0.2.2-rc.5 API: establish a managed child activation. */
   startActivation?(spec: DshSubagentActivationSpec): Promise<DshSubagentActivation>
+  /**
+   * 0.3.0-rc.1 API: steer one follow-up message to another live continuable
+   * member of the same subagent tree (sender must be the exact live parent
+   * Agent). Resolves with the accepted inbox message id; cancellation in
+   * options stops only pre-acceptance work.
+   */
+  sendMessage?(
+    sender: DshAgent,
+    targetId: string,
+    content: readonly DshContentBlock[],
+    options: { readonly signal: AbortSignal },
+  ): Promise<string>
 }
 
 /** DSH session-title service (ctx.sessionTitle), used to surface session titles. */
@@ -433,7 +451,16 @@ export interface DshPtcRunSandbox {
 export interface DshPtcRunResult {
   readonly sandbox?: DshPtcRunSandbox
   readonly value?: DshPtcJsonValue
-  readonly logs: readonly string[]
+  /**
+   * 0.3.0-rc.1 captured output blocks in emission order. Adjacent text
+   * fragments concatenate without separators (host PtcOutput contract);
+   * image blocks carry no text and are ignored by the text projection.
+   */
+  readonly output?: readonly { readonly type: string; readonly text?: string }[]
+  /** True when captured output/diagnostic text was truncated by the runtime. */
+  readonly outputTruncated?: boolean
+  /** 0.2.x captured log lines; kept optional for backwards compatibility. */
+  readonly logs?: readonly string[]
   readonly error?: DshPtcRunFailure
 }
 
@@ -476,4 +503,3 @@ export interface DshToolsPipelineModule {
     maxParallel: () => number,
   ): Promise<{ readonly results: readonly DshToolBatchEntry[] }>
 }
-

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ToolRunner, isControlPlaneCall, isParallelSafeCall } from '../dist/content/tool-runner.js'
+import { ToolRunner, isControlPlaneCall, isIsolatedDelegateCall, isParallelSafeCall } from '../dist/content/tool-runner.js'
 import { PageLock } from '../dist/content/page-lock.js'
 
 const flush = async (times = 6) => { for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r)) }
@@ -44,11 +44,13 @@ function makeHarness(overrides = {}) {
     connected: [],
     pendingShown: null,
     pendingCounts: [],
+    isolatedRunning: [],
     getPermissionMode() { return this.mode },
     getEnabledGroups() { return this.groups },
     setStatus(text, level) { this.statuses.push({ text, level }) },
     appendLog(text, level) { this.logs.push({ text, level }) },
     setExecuting(on) { this.executing.push(on) },
+    setIsolatedRunning(on) { this.isolatedRunning.push(on) },
     setConnected(v) { this.connected.push(v) },
     setPendingReplyCount(n) { this.pendingCounts.push(n) },
     showPendingApproval(items) { this.pendingShown = items },
@@ -502,4 +504,259 @@ test('interrupted batch still replies a terminal INTERRUPTED result to the web s
   const filled = h.adapter.filled.join('\n')
   assert.ok(filled.includes('INTERRUPTED'), 'web side receives explicit INTERRUPTED results')
   assert.equal(h.rpc.calls.length, 1, 'second call never dispatched after interrupt')
+})
+
+test('idle dsh_delegate_status(wait_ms) takes the control bypass and never blocks a normal dsh_ptc', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'full'
+  const pageLock = new PageLock()
+  const runner = makeLockedRunner(h, pageLock)
+  let releaseStatus
+  const statusGate = new Promise((r) => { releaseStatus = r })
+  h.rpc.handler = async (params) => {
+    if (params.name === 'dsh_delegate_status') await statusGate
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.name, isError: false } }
+  }
+  h.adapter.response = {
+    messageId: 'm-idle-status',
+    text: toolBlock([{ name: 'dsh_delegate_status', arguments: { wait_ms: 240000 } }]),
+    isComplete: true,
+  }
+  runner.pollOnce()
+  h.nowRef.value += 1000
+  runner.pollOnce()
+  await flush(5)
+  assert.equal(h.rpc.calls.length, 1, 'status dispatched via bypass even while idle')
+  assert.equal(h.rpc.calls[0].name, 'dsh_delegate_status')
+  assert.equal(pageLock.owner(), null, 'control bypass never acquires the tool-batch lock')
+  assert.equal(h.adapter.submitted, 0, 'long status wait still in flight')
+  // A subsequent normal call must run to completion despite the pending status wait.
+  h.adapter.response = {
+    messageId: 'm-idle-ptc',
+    text: toolBlock([{ name: 'dsh_ptc', arguments: { code: 'await tools.read({path:"a.txt"})' } }]),
+    isComplete: true,
+  }
+  runner.pollOnce()
+  h.nowRef.value += 1000
+  runner.pollOnce()
+  await flush(8)
+  assert.ok(h.rpc.calls.some((c) => c.name === 'dsh_ptc'), 'normal dsh_ptc executed while status wait pending')
+  assert.equal(h.adapter.submitted, 1, 'normal reply delivered without waiting for status')
+  releaseStatus()
+  await flush(8)
+  assert.equal(h.adapter.submitted, 2, 'status bypass reply delivered after its wait resolves')
+  assert.equal(pageLock.owner(), null)
+})
+
+test('mixed control + normal calls in one idle message execute together in ONE combined reply even after the latest message is replaced', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'full'
+  h.rpc.handler = async (params) => {
+    if (params.name === 'dsh_delegate_status') {
+      // Simulate the new AI turn triggered by the control reply: the
+      // original mixed message is no longer the latest response.
+      h.adapter.response = { messageId: 'm-next-turn', text: 'plain next turn, no tools', isComplete: true }
+    }
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.name, isError: false } }
+  }
+  await drivePoll(h, [
+    { name: 'dsh_delegate_status', arguments: { job_id: 'j9' } },
+    { name: 'read', arguments: { path: 'a.txt' } },
+  ], 'm-mixed-idle')
+  await flush(10)
+  assert.deepEqual(h.rpc.calls.map((c) => c.name), ['dsh_delegate_status', 'read'], 'both control and normal calls executed')
+  const filled = h.adapter.filled.join('\n')
+  assert.ok(filled.includes('OK:dsh_delegate_status'), 'control result delivered')
+  assert.ok(filled.includes('OK:read'), 'normal remainder result delivered, not stranded')
+  assert.equal(h.adapter.submitted, 1, 'single combined reply submitted (no early control-only split reply)')
+  assert.equal(h.adapter.filled.length, 1, 'exactly one filled reply containing every result')
+  const combined = h.adapter.filled[0]
+  assert.ok(combined.indexOf('OK:dsh_delegate_status') < combined.indexOf('OK:read'), 'combined reply preserves original block order')
+  // Re-polling (same or next message) must not re-execute either call.
+  h.runner.pollOnce()
+  h.nowRef.value += 1000
+  h.runner.pollOnce()
+  await flush(6)
+  assert.equal(h.rpc.calls.length, 2, 'already-processed keys are deduplicated')
+})
+
+test('idle + mixed [dsh_delegate_status, dsh_ptc, dsh_delegate_status] executes all 3 together in one combined submission', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'full'
+  const pageLock = new PageLock()
+  const runner = makeLockedRunner(h, pageLock)
+  h.rpc.handler = async (params) => {
+    if (params.name === 'dsh_delegate_status') {
+      // A split control-only reply would trigger this new AI turn and
+      // replace the mixed message as latest, stranding the dsh_ptc.
+      h.adapter.response = { messageId: 'm-triple-next-turn', text: 'plain next turn, no tools', isComplete: true }
+    }
+    return {
+      ok: true,
+      result: { callId: params.callId, content: 'OK:' + params.name + ':' + (params.args?.job_id ?? 'ptc'), isError: false },
+    }
+  }
+  h.adapter.response = {
+    messageId: 'm-triple-idle',
+    text: toolBlock([
+      { name: 'dsh_delegate_status', arguments: { job_id: 'j1' } },
+      { name: 'dsh_ptc', arguments: { code: 'await tools.read({path:"a.txt"})' } },
+      { name: 'dsh_delegate_status', arguments: { job_id: 'j2' } },
+    ]),
+    isComplete: true,
+  }
+  runner.pollOnce()
+  h.nowRef.value += 1000
+  runner.pollOnce()
+  await flush(10)
+  assert.deepEqual(
+    h.rpc.calls.map((c) => c.name),
+    ['dsh_delegate_status', 'dsh_ptc', 'dsh_delegate_status'],
+    'all 3 blocks executed in the same turn (dsh_ptc not split off or delayed)',
+  )
+  assert.equal(h.adapter.submitted, 1, 'exactly one combined submission')
+  assert.equal(h.adapter.filled.length, 1, 'exactly one filled reply')
+  const combined = h.adapter.filled[0]
+  const i1 = combined.indexOf('OK:dsh_delegate_status:j1')
+  const i2 = combined.indexOf('OK:dsh_ptc:ptc')
+  const i3 = combined.indexOf('OK:dsh_delegate_status:j2')
+  assert.ok(i1 !== -1 && i2 !== -1 && i3 !== -1, 'all 3 results present in the combined reply')
+  assert.ok(i1 < i2 && i2 < i3, 'combined reply preserves original block order')
+  assert.equal(pageLock.owner(), null, 'tool-batch lock released after the combined batch')
+  assert.equal(runner.busy, false, 'runner idle after the combined batch')
+})
+
+test('idle + pure [dsh_delegate_status(wait_ms: 240000)] uses control bypass and does not block a subsequent dsh_ptc', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'full'
+  const pageLock = new PageLock()
+  const runner = makeLockedRunner(h, pageLock)
+  let releaseStatus
+  const statusGate = new Promise((r) => { releaseStatus = r })
+  h.rpc.handler = async (params) => {
+    if (params.name === 'dsh_delegate_status') await statusGate
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.name, isError: false } }
+  }
+  h.adapter.response = {
+    messageId: 'm-pure-status-240s',
+    text: toolBlock([{ name: 'dsh_delegate_status', arguments: { wait_ms: 240000 } }]),
+    isComplete: true,
+  }
+  runner.pollOnce()
+  h.nowRef.value += 1000
+  runner.pollOnce()
+  await flush(5)
+  assert.deepEqual(h.rpc.calls.map((c) => c.name), ['dsh_delegate_status'], 'pure status dispatched via control bypass while idle')
+  assert.equal(pageLock.owner(), null, 'control bypass never acquires the tool-batch lock')
+  assert.equal(runner.busy, false, 'long status wait does not mark the runner busy')
+  assert.equal(h.adapter.submitted, 0, 'status reply still pending its long wait')
+  h.adapter.response = {
+    messageId: 'm-pure-ptc-after',
+    text: toolBlock([{ name: 'dsh_ptc', arguments: { code: 'await tools.read({path:"a.txt"})' } }]),
+    isComplete: true,
+  }
+  runner.pollOnce()
+  h.nowRef.value += 1000
+  runner.pollOnce()
+  await flush(8)
+  assert.ok(h.rpc.calls.some((c) => c.name === 'dsh_ptc'), 'subsequent dsh_ptc executed without waiting for the status wait')
+  assert.equal(h.adapter.submitted, 1, 'dsh_ptc reply delivered while status wait still pending')
+  assert.ok(h.adapter.filled.join('\n').includes('OK:dsh_ptc'), 'dsh_ptc result delivered')
+  releaseStatus()
+  await flush(8)
+  assert.equal(h.adapter.submitted, 2, 'status bypass reply delivered once its wait resolves')
+  assert.equal(pageLock.owner(), null)
+})
+
+test('mixed control + normal message arriving during a running batch queues the normal remainder until the batch finishes', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'full'
+  let releaseBatch
+  const gate = new Promise((r) => { releaseBatch = r })
+  h.rpc.handler = async (params) => {
+    if (params.args?.task === 'blocking') await gate
+    if (params.name === 'dsh_delegate_status') {
+      h.adapter.response = { messageId: 'm-after-control', text: 'next plain turn', isComplete: true }
+    }
+    return { ok: true, result: { callId: params.callId, content: 'OK:' + params.name, isError: false } }
+  }
+  const batch = h.runner.executeCalls([{ name: 'dsh_delegate', arguments: { task: 'blocking', mode: 'session' } }])
+  await flush(5)
+  assert.equal(h.rpc.calls.length, 1, 'blocking batch in flight')
+  h.adapter.response = {
+    messageId: 'm-mixed-busy',
+    text: toolBlock([
+      { name: 'dsh_delegate_status', arguments: { job_id: 'j5' } },
+      { name: 'read', arguments: { path: 'b.txt' } },
+    ]),
+    isComplete: true,
+  }
+  h.runner.pollOnce()
+  h.nowRef.value += 1000
+  h.runner.pollOnce()
+  await flush(8)
+  assert.ok(h.rpc.calls.some((c) => c.name === 'dsh_delegate_status'), 'control dispatched via bypass during batch')
+  assert.ok(!h.rpc.calls.some((c) => c.name === 'read'), 'normal remainder queued, not run mid-batch')
+  releaseBatch()
+  await batch
+  await flush(10)
+  assert.ok(h.rpc.calls.some((c) => c.name === 'read'), 'queued normal remainder executed after batch finished')
+  assert.ok(h.adapter.filled.join('\n').includes('OK:read'), 'remainder result delivered')
+})
+
+test('interrupting while idle/pending does not poison the next batch', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'ask'
+  await drivePoll(h, [{ name: 'write', arguments: { path: 'a.txt', content: 'x' } }], 'm-pending-write')
+  assert.ok(h.ui.pendingShown, 'batch parked awaiting approval')
+  h.runner.interruptActive()
+  assert.equal(h.rpc.aborts.length, 0, 'no active call to abort while pending')
+  h.runner.approvePending()
+  await flush(8)
+  assert.equal(h.rpc.calls.length, 1, 'approved batch still executes after idle interrupt')
+  assert.equal(h.rpc.calls[0].name, 'write')
+  assert.ok(!h.adapter.filled.join('\n').includes('INTERRUPTED'), 'next batch not poisoned by earlier interrupt')
+})
+
+test('idle dsh_delegate_cancel bypass does not poison the subsequent batch', async () => {
+  const h = makeHarness()
+  h.ui.mode = 'full'
+  await drivePoll(h, [{ name: 'dsh_delegate_cancel', arguments: { job_id: 'j-cancel' } }], 'm-idle-cancel')
+  await flush(8)
+  assert.deepEqual(h.rpc.calls.map((c) => c.name), ['dsh_delegate_cancel'])
+  await drivePoll(h, [{ name: 'read', arguments: { path: 'a.txt' } }], 'm-after-cancel')
+  await flush(8)
+  assert.ok(h.rpc.calls.some((c) => c.name === 'read'), 'next batch executes after idle cancel bypass')
+  assert.ok(h.adapter.filled.join('\n').includes('OK:read'))
+})
+
+test('360s TOOL_CALL_TIMEOUT (scaled) triggers rpc.abortTool for the timed-out callId', async () => {
+  const h = makeHarness()
+  h.rpc.handler = () => new Promise(() => {})
+  const runner = makeLockedRunner(h, new PageLock(), { callTimeoutMs: 30 })
+  await runner.executeCalls([{ name: 'read', arguments: {} }])
+  assert.ok(h.adapter.filled.some((t) => t.includes('TOOL_CALL_TIMEOUT')), 'timeout surfaced as error result')
+  assert.equal(h.rpc.aborts.length, 1, 'timeout immediately aborts the underlying run')
+  assert.equal(h.rpc.aborts[0].callId, h.rpc.calls[0].callId)
+  assert.equal(h.rpc.aborts[0].targetSessionId, 'sess-1')
+})
+
+test('in-flight isolated delegate drives the live running indicator', async () => {
+  assert.equal(isIsolatedDelegateCall({ name: 'dsh_delegate', arguments: { mode: 'isolated' } }), true)
+  assert.equal(isIsolatedDelegateCall({ name: 'dsh_delegate', arguments: { mode: 'session' } }), false)
+  assert.equal(isIsolatedDelegateCall({ name: 'read', arguments: {} }), false)
+  const h = makeHarness()
+  let release
+  const gate = new Promise((r) => { release = r })
+  h.rpc.handler = async (params) => {
+    await gate
+    return { ok: true, result: { callId: params.callId, content: 'OK:isolated', isError: false } }
+  }
+  const pending = h.runner.executeCalls([{ name: 'dsh_delegate', arguments: { mode: 'isolated', task: 'side' } }])
+  await flush(5)
+  assert.deepEqual(h.ui.isolatedRunning, [true], 'running indicator shown while isolated call in flight')
+  assert.ok(h.ui.statuses.some((s) => s.text.includes('isolated 子代理运行中')), 'live isolated status text shown')
+  release()
+  await pending
+  assert.deepEqual(h.ui.isolatedRunning, [true, false], 'running indicator cleared on completion')
 })

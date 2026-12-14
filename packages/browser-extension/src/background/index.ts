@@ -299,7 +299,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }, 20_000)
     void (wsClient.authenticated ? Promise.resolve(true) : wsClient.connect())
       // Bounded above the content-side 360s guard and the 300s delegate_status wait cap.
-      .then(() => wsClient.request<ToolCallResult>('tools.call', params, { timeoutMs: 420_000 }))
+      .then(() => wsClient.request<ToolCallResult>('tools.call', params, {
+        timeoutMs: 420_000,
+        // On the 420s background timeout, best-effort abort gateway-side so
+        // the plugin cancels/disposes the underlying tool run (no orphans).
+        abortOnTimeout: {
+          method: 'tools.abort',
+          params: {
+            callId: params.callId,
+            ...(params.targetSessionId ? { targetSessionId: params.targetSessionId } : {}),
+          },
+        },
+      }))
       .then((res) => sendResponse({ ok: true, result: res }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }))
       .finally(() => clearInterval(keepalive))

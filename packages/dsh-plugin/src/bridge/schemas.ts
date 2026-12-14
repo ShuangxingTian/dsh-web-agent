@@ -19,7 +19,7 @@ export const RUN_CODE_TOOL_NAME = 'run_code'
 export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
   name: DSH_DELEGATE_TOOL_NAME,
   description:
-    'Delegate a task to DSH. mode="session" (default, preferred for continuous development) continues the bound session via followup and reuses its repository context, prior decisions and tool state across rounds. mode="isolated" derives a clean one-shot child Agent from the bound session cwd/permissions/skills, runs it, returns the final text and releases it; use isolated only for parallel, independent or anti-pollution side tasks, not as the default.',
+    'Delegate a task to DSH. mode="session" (default, preferred for continuous development) continues the bound session via followup and reuses its repository context, prior decisions and tool state across rounds; session is the default for single-track main tasks, including the initial repo review. mode="isolated" derives a clean one-shot child Agent from the bound session cwd/permissions/skills and returns its final text (a continuable child may be retained for resume_job_id follow-ups instead of being released immediately); use isolated only for parallel, independent or anti-pollution side tasks, not as the default.',
   parameters: {
     type: 'object',
     properties: {
@@ -36,7 +36,12 @@ export const DSH_DELEGATE_SCHEMA: ExposedToolSchema = {
         type: 'string',
         enum: ['session', 'isolated'],
         description:
-          'session (default, preferred): continue the bound session with its repository context across rounds (continuous development). isolated: clean one-shot child Agent with zero pollution to the main session; only for parallel / independent / anti-pollution side tasks (read-only research / triage).',
+          'session (default, preferred): continue the bound session with its repository context across rounds (continuous development); session is the default for single-track main tasks, including the initial repo review, and whenever prior decisions or tool state matter. isolated: clean one-shot child Agent with zero pollution to the main session; only for parallel / independent / anti-pollution side tasks.',
+      },
+      resume_job_id: {
+        type: 'string',
+        description:
+          'Optional, mode="isolated" only: resume a previous isolated child by the resume_job_id returned when that run finished or failed (retained up to 15 minutes, at most 10 handles). The new task is steered into the same child instead of starting a fresh one; an expired or unknown id returns RESUME_UNAVAILABLE.',
       },
       async: {
         type: 'boolean',
@@ -73,13 +78,13 @@ export const DSH_DELEGATE_STATUS_SCHEMA: ExposedToolSchema = {
 export const DSH_PTC_SCHEMA: ExposedToolSchema = {
   name: DSH_PTC_TOOL_NAME,
   description:
-    'Run a program inside DSH (PTC mode): the code is the body of an async function with top-level await/return, emitting output via console.log(...) or a returned JSON value. Native DSH tools are callable as async functions under the tools.* namespace (signatures in toolsList.ptcCallableTools). dsh_* bridge tools and run_code are not callable from the program.',
+    'Run a program inside DSH (PTC mode): the code uses top-level await/return — an async function body on function-body runtimes, auto-wrapped in an async IIFE on repl/script runtimes — emitting output via console.log(...) or a returned/trailing JSON value. Native DSH tools are callable as async functions under the tools.* namespace (signatures in toolsList.ptcCallableTools). dsh_* bridge tools and run_code are not callable from the program.',
   parameters: {
     type: 'object',
     properties: {
       code: {
         type: 'string',
-        description: 'Program source: async function body using await tools.<name>(args) for native tools.',
+        description: 'Program source using await tools.<name>(args) for native tools; top-level return, console.log(...) and a trailing expression all work (top-level return is auto-wrapped on repl/script runtimes).',
       },
       description: {
         type: 'string',
